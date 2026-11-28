@@ -70,6 +70,7 @@ TETRAHEDRA = np.array(
 EVAL_CHUNK = 32768  # _evaluate's chunk
 ORB_BLOCK = 512  # orbital_values' block
 BAND_STRIDE = 4  # narrow band: coarse scan of every 4th grid plane
+BAND_EXTREMUM_FACTOR = 10.0  # narrow band: coarse density minima inside below 10 x ISOVALUE (maxima outside above / 10) seed
 
 
 def _evaluate(pts, coords, basis, wfx, with_alie=False, chunk=EVAL_CHUNK):
@@ -593,18 +594,30 @@ def _band_grid(wfx, basis, shape, axes, chunk_points):
     cube and its 26 neighbours until no new point is needed. Fill: each unevaluated
     6-connected region takes the class of the evaluated points it touches; a region
     touching both classes hides surface and is evaluated. A closed surface piece lying
-    entirely inside one coarse cell, between evaluated points, is not seen."""
+    entirely inside one coarse cell (a low-density cavity between ligands) is invisible
+    to the coarse cubes, so the coarse points that are local density minima over their
+    26 coarse neighbours, inside and below BAND_EXTREMUM_FACTOR x ISOVALUE, also seed
+    the 8 coarse cells around them (and, for small islands of density, local maxima
+    outside above ISOVALUE / BAND_EXTREMUM_FACTOR). A piece whose density extremum does
+    not show on the coarse lattice is still not seen."""
     coords = wfx["coords"]
     npts = int(np.prod(shape))
     layout = _grid_layout(shape, axes, chunk_points)
     ci = [np.unique(np.append(np.arange(0, n, BAND_STRIDE), n - 1)) for n in shape]
     cx, cy, cz = np.meshgrid(axes[0][ci[0]], axes[1][ci[1]], axes[2][ci[2]], indexing="ij")
     crho, _, _ = _evaluate(np.stack([cx.ravel(), cy.ravel(), cz.ravel()], axis=1), coords, basis, wfx)
-    cin = (crho >= ISOVALUE).reshape(cx.shape)
+    c3 = crho.reshape(cx.shape)
+    cin = c3 >= ISOVALUE
     cc = _cube_count(cin)
     need = np.zeros(shape, dtype=bool)
     for a, b, c in np.argwhere((cc > 0) & (cc < 8)):
         need[ci[0][a] : ci[0][a + 1] + 1, ci[1][b] : ci[1][b + 1] + 1, ci[2][c] : ci[2][c + 1] + 1] = True
+    lo = cin & (c3 < BAND_EXTREMUM_FACTOR * ISOVALUE) & (c3 <= ndimage.minimum_filter(c3, size=3, mode="nearest"))
+    hi = ~cin & (c3 > ISOVALUE / BAND_EXTREMUM_FACTOR) & (c3 >= ndimage.maximum_filter(c3, size=3, mode="nearest"))
+    extrema = np.argwhere(lo | hi)
+    for p in extrema:
+        sl = tuple(slice(ci[k][max(p[k] - 1, 0)], ci[k][min(p[k] + 1, len(ci[k]) - 1)] + 1) for k in range(3))
+        need[sl] = True
     val = np.zeros(npts)
     known = np.zeros(npts, dtype=bool)
     need = need.ravel()
@@ -634,7 +647,7 @@ def _band_grid(wfx, basis, shape, axes, chunk_points):
         v3 = val.reshape(shape)
         v3[unk & has_in[lab]] = 1.0
         return v3, {"points_evaluated": int(evaluated), "points_known": int(known.sum()), "points_total": npts,
-                    "coarse_points": int(crho.size)}
+                    "coarse_points": int(crho.size), "extremum_seeds": int(len(extrema))}
 
 
 def molecular_surface(wfx, basis, spacing, chunk_points=262144, band=True):

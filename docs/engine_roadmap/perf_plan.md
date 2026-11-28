@@ -309,6 +309,20 @@ Phase 2.4 results (branch perf/phase2b, 2026-11-27), surface engine narrow band,
   3.7e-15, ESP variances and balance of charges 2.3e-15 or less, areas 1.5e-16. The point variant
   was kept (P4) and the block variant removed. The ESP surface gains less because the ESP at the
   vertices, untouched here, is most of its time.
+- Cavity miss found by the NERSC run (2026-11-28): 9 of 440 openac jobs (Cp, COT and semiquinone
+  actinide complexes) lost a closed ALIE surface piece, area 1.2-3.1 Bohr^2 smaller, ALIE maximum
+  changed on 2 (15.74 -> 11.74 eV); 1 of 168 LRC jobs (MOBH19_Ru4, 0.39 Bohr^2). The piece is a
+  low-density cavity in a pocket between ligand H atoms (x2c_UC39H63 spin 4 SVP: 1.0 x 0.8 x 0.8
+  Bohr, minimum rho 9.4e-4, all 48 coarse points around it inside at 1.08 x ISOVALUE or more).
+  Fix: coarse points that are local density minima over their 26 coarse neighbours, inside and
+  below BAND_EXTREMUM_FACTOR (10) x ISOVALUE, also seed the 8 coarse cells around them (and, for
+  islands, local maxima outside above ISOVALUE / 10); surface meta `band` gains
+  `extremum_seeds`. A piece whose density extremum does not show on the coarse lattice is still
+  not seen. Checks: the 9 NERSC jobs give the full box's cut cubes exactly (1-8 seeds per job);
+  the 99-job set keeps the same mesh as the full box for ALIE and ESP (6 and 7 seeds over the
+  set, outputs within 2.9e-14 relative); cost on the 10 largest local jobs 80.08 -> 80.26 s
+  (0.2%); synthetic test with a cavity inside one coarse cell, which the band without the seeds
+  misses.
 
 Phase 2.6 results (branch perf/phase2b, 2026-11-28), MBIS chord fit and distance stopping rule
 (P1c), value-changing, ENGINE_VERSION 11 (MBIS_FAMILY):
