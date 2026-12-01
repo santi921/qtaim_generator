@@ -48,8 +48,9 @@ The full_set 1 gain is the CHELPG ESP kernel (65% of the cost, 14-19x in a proto
 | P1c | (2026-11-27) The MBIS stopping rule itself | Change it (value-changing, ENGINE_VERSION entry): see Phase 3 |
 | P2 | Threads per job on the clusters | 1 thread per job, many jobs per node. Lands with phase 1: in the local layout the native conversion and ORCA parse of every job run in the one parent process under its GIL, which 128 single-thread jobs per node would saturate |
 | P3 | Value-changing options (MBIS stalled-check stop, QTAIM seed thinning + capture radius, bond-path step 0.10 Bohr) | Evaluate each: measure how far stored values move, then decide per option |
-| P4 | Surface narrow band: point-level (roundoff, about 2.5x on ALIE) or block-level (bitwise, 1.6x) | Measure how much the derived surface values differ under the point-level variant, then decide |
+| P4 | Surface narrow band: point-level (roundoff, about 2.5x on ALIE) or block-level (bitwise, 1.6x) | Measure how much the derived surface values differ under the point-level variant, then decide. Decided 2026-11-27: point-level (same mesh on 99 of 99 jobs, stored values within 2.9e-14 relative; phase 2.4 results) |
 | P5 | GPU | After phases 0-3 |
+| P6 | (2026-11-27) Phase 2.4-2.6 order and packaging | 2.5 QTAIM, then 2.4 surface, then 2.6 MBIS; 2.6 lands together with the P1c stopping rule under one ENGINE_VERSION bump; one branch (perf/phase2b), one cluster run and one PR at the end |
 
 ## Phase 0: per-job overhead (bitwise, this branch)
 
@@ -264,12 +265,168 @@ in one process, 1 thread, the ESP kernel already in both:
   their 1e-11 solution. The per-step stopping rule can stop a slow refit 3.3e-5 e short of its
   fixed point (trunk on the Pu nitrate), which Phase 3 addresses.
 
+Phase 2.5 results (branch perf/phase2b, 2026-11-27), QTAIM engine, roundoff:
+
+- `density_derivatives(extras=False)`: rho, gradient and Hessian only, by the same operations as
+  the full call (bitwise, tested); used by the Newton steps, the final eigenvalues and the bond-path
+  start.
+- Engine-mode search: seeds bitwise equal to an earlier seed are dropped (`_dedup_stages`; the
+  nuclei are kept whole), and every non-nuclear stage runs as one Newton batch; per-stage
+  statistics come from each seed's stage label and gain `duplicate_seeds`. Multiwfn-parity mode
+  (seeds="multiwfn") is unchanged.
+- `_morton_order`: the key is built in a numba loop instead of 60 numpy operations (same order,
+  tested; 1-32 points about 5 us instead of about 139 us). Skipping the sort for small calls was
+  rejected: the row order changes GEMM rounding (115 of 256 small calls not bitwise).
+- cp_search.analyze, trunk (c44a3f8) vs branch on 89 jobs (the 87-job set plus 54 and 110 atoms):
+  CP types and counts, bond-path atoms and ends, Poincare-Hopf sums identical on all 89; positions
+  within 1.1e-14 Bohr; properties within 1e-14 of each job's largest value, except ellipticity
+  (9.2e-13 absolute on 3.58), spin (1.1e-16 absolute) and the gradient at CPs (6.3e-15 absolute,
+  i.e. zero); all below CPprop.txt's 10 printed digits. Newton evaluations 0.865 of trunk.
+- One core, best of 2, analyze (search alone): 12 atoms 0.230 -> 0.142 s, 1.62x (1.88x); 39 atoms
+  Cs 4.45 -> 3.43 s, 1.30x (1.68x); 54 atoms V4 5.38 -> 3.76 s, 1.43x (1.50x); 110 atoms 26.8 ->
+  20.9 s, 1.29x (1.32x).
+
+Phase 2.4 results (branch perf/phase2b, 2026-11-27), surface engine narrow band, roundoff (P4):
+
+- `molecular_surface(band=True)` (default; band=False is the full box, Multiwfn's way): a
+  coarse scan of every 4th grid plane seeds the cubes the surface cuts; tracking evaluates the
+  corners of every cut cube and its 26 neighbours until nothing new is needed; each unevaluated
+  6-connected region takes the class (1.0 inside, 0.0 outside) of the evaluated points it touches,
+  and a region touching both is evaluated. Each needed point is evaluated with the primitive groups
+  of the full grid's block it belongs to (same columns; the product over fewer rows rounds
+  differently). Not provable: a closed surface piece lying inside one coarse cell (0.8 Bohr at the
+  ALIE spacing) between evaluated points would be missed. Surface meta gains `band` (point counts).
+- 99-job set (1 thread, 12 jobs at a time), full box vs block variant vs point variant:
+
+  | function | variant | mesh counts differ | outputs not bitwise | grid stage | whole function | points evaluated |
+  |---|---|---|---|---|---|---|
+  | ALIE | block | 0 | 0 | 603 -> 332 s (1.82x) | 831 -> 553 s (1.50x) | median 47% |
+  | ALIE | point | 0 | 6 | 603 -> 136 s (4.42x) | 831 -> 355 s (2.34x) | median 15% |
+  | ESP | block | 0 | 0 | 294 -> 176 s (1.67x) | 828 -> 701 s (1.18x) | median 52% |
+  | ESP | point | 0 | 25 | 294 -> 79 s (3.74x) | 828 -> 590 s (1.40x) | median 19% |
+
+  Point variant, largest changes: ALIE_Overall_skewness 2.9e-14 relative, ESP_Overall_skewness
+  3.7e-15, ESP variances and balance of charges 2.3e-15 or less, areas 1.5e-16. The point variant
+  was kept (P4) and the block variant removed. The ESP surface gains less because the ESP at the
+  vertices, untouched here, is most of its time.
+- Cavity miss found by the NERSC run (2026-11-28): 9 of 440 openac jobs (Cp, COT and semiquinone
+  actinide complexes) lost a closed ALIE surface piece, area 1.2-3.1 Bohr^2 smaller, ALIE maximum
+  changed on 2 (15.74 -> 11.74 eV); 1 of 168 LRC jobs (MOBH19_Ru4, 0.39 Bohr^2). The piece is a
+  low-density cavity in a pocket between ligand H atoms (x2c_UC39H63 spin 4 SVP: 1.0 x 0.8 x 0.8
+  Bohr, minimum rho 9.4e-4, all 48 coarse points around it inside at 1.08 x ISOVALUE or more).
+  Fix: coarse points that are local density minima over their 26 coarse neighbours, inside and
+  below BAND_EXTREMUM_FACTOR (10) x ISOVALUE, also seed the 8 coarse cells around them (and, for
+  islands, local maxima outside above ISOVALUE / 10); surface meta `band` gains
+  `extremum_seeds`. A piece whose density extremum does not show on the coarse lattice is still
+  not seen. Checks: the 9 NERSC jobs give the full box's cut cubes exactly (1-8 seeds per job);
+  the 99-job set keeps the same mesh as the full box for ALIE and ESP (6 and 7 seeds over the
+  set, outputs within 2.9e-14 relative); cost on the 10 largest local jobs 80.08 -> 80.26 s
+  (0.2%); synthetic test with a cavity inside one coarse cell, which the band without the seeds
+  misses.
+
+Phase 2.6 results (branch perf/phase2b, 2026-11-28), MBIS chord fit and distance stopping rule
+(P1c), value-changing, ENGINE_VERSION 11 (MBIS_FAMILY):
+
+- Analytic sparse Jacobian of the MBIS map in (log populations, log widths)
+  (`_mbis_jacobian_matrix`, checked against finite differences); chord iteration
+  x <- x + (I - J)^-1 (G(x) - x) with one factorization (`_mbis_chord`). A fit switches to the
+  chord when its per-step change is below MBIS_CHORD_SWITCH (1e-3); a check fit within
+  MBIS_CHORD_NEAR (0.1 in log parameters) of the default fit's fixed point borrows the default's
+  Jacobian; the fuzzy refit starts from the charge fit with its Jacobian.
+- Stopping rule: the chord step (estimated distance to the fixed point) below MBIS_TOL (1e-8 e in
+  populations, 1e-8 relative in widths). After two failed chords the old per-step rule applies.
+  The meta records which rule each fit met (`mbis_stop_rule`).
+- 113-job set (1 thread, 12 jobs at a time), trunk (0014371) vs branch vs a 1e-12 step-rule
+  reference continuing trunk's iteration. Selection identical on all 113. Rule met: selected charge
+  fit distance 109 / step 4, fuzzy refit distance 112 / step 1. Distance to the reference (e):
+
+  | quantity | trunk max | trunk median | trunk jobs > 1e-8 | branch max | branch median | branch jobs > 1e-8 |
+  |---|---|---|---|---|---|---|
+  | charges | 4.6e-5 | 2.3e-8 | 78 | 3.1e-4 | 6.9e-12 | 3 |
+  | fuzzy-refit charges | 1.6e-7 | 2.9e-8 | 72 | 8.2e-5 | 1.2e-11 | 3 |
+  | fuzzy-refit shell populations | 2.9e-5 | 1.4e-7 | 109 | 2.1e-3 | 5.8e-11 | 3 |
+
+  | cost | trunk | branch | ratio |
+  |---|---|---|---|
+  | selection, map evaluations | 189793 | 174385 | 1.09x |
+  | fuzzy refit, map evaluations | 6498 | 2419 | 2.69x |
+  | selection + fuzzy refit, s | 6371 | 5855 | 1.09x |
+  | fuzzy refit, s | 401 | 120 | 3.34x |
+
+  The selection gains little because stalled check fits (Phase 3) dominate it.
+- Fixed-point clusters on actinides (accepted 2026-11-28): the branch maxima are PuNO5Cl3 spin 1
+  (charges 3.1e-4 e), PuNO5Cl3 spin 3 (fuzzy refit 8.2e-5 e, outermost Pu shell 2.1e-3 e) and
+  UN3O11 R2SCAN (fuzzy refit 7.5e-6 e). Both the branch and the reference end points are fixed
+  points (fresh-Jacobian distance 1e-11 to 3e-10); the residual on the line between them is a
+  sawtooth with jumps, so the map (with Multiwfn's density cutoffs, MBIS_DENCUT and the reach
+  limits) is discontinuous there, and a nearly flat direction (smallest singular value of I - J
+  about 1.7e-3) leaves a cluster of fixed points whose objectives differ by at most 4e-9 relative
+  (below MBIS_TIE_REL; the branch's is the larger in all three). Which one a fit reaches depends on
+  its path: actinide outer-shell populations are reproducible to about 1e-3 e and charges to about
+  3e-4 e whatever the stopping rule. The reference matches trunk on these jobs only because it
+  continues trunk's iteration. Sm3Ir3 (4.6e-5 e) is the same case for trunk and branch alike.
+- Per-guess convergence vs trunk: 298 both, 37 neither, 3 trunk-only failures now converge, 1
+  trunk-only success now fails (rmechdb_1392 x0.6 check fit, Mg shell near merging, |d| / |r|
+  about 600): the 1e-12 reference fails it too, trunk's step rule passed about 6e-6 short of the
+  fixed point. Selection unchanged.
+
+Phase 2b cluster run (2026-11-28/29), trunk (c44a3f8) vs branch, full_set 1, 1 thread per job:
+
+- NERSC Perlmutter, openac 440, 128 x 1: the branch at 3b59c2c lost the ALIE cavity on 9 jobs
+  (phase 2.4 results); rerun at 2f3c5b7 with the extremum seeds. All 440 validated in every tree.
+  Fixed branch vs trunk: no job with an ALIE area or maximum difference above 1e-9 (areas within
+  4.5e-13 Bohr^2); charge.json mbis 1.6e-4 e and mbis_fuzzy_density 3.3e-5 e (the accepted
+  actinide fixed-point clusters, 2.6 results); qtaim within 1e-10. Branch vs fixed branch: only
+  ALIE changed (MBIS, CHELPG and the other charges bitwise).
+
+  | tree | wall | jobs/node-hour | steady | median job | mean core-s/job | peak node RSS |
+  |---|---|---|---|---|---|---|
+  | trunk | 10452 s | 151.5 | 197.9 | 1851 s | 2216 | 111.7 GB |
+  | branch (3b59c2c) | 8007 s | 197.8 (1.31x) | 248.7 (1.26x) | 1499 s | 1743 | 110.9 GB |
+  | fixed branch (2f3c5b7) | 8081 s | 196.0 (1.29x) | 242.8 (1.23x) | 1509 s | 1739 (1.27x) | 108.4 GB |
+
+- LRC lr7, tm_react 168, 56 x 1, branch at 3b59c2c: all 168 validated in both trees. The one ALIE
+  difference (MOBH19_Ru4, 0.39 Bohr^2) is the cavity miss: at 2f3c5b7 its band mesh equals the full
+  box (3 extremum seeds). Otherwise charge.json mbis 4.3e-6 e, mbis_fuzzy_density 1.1e-6 e,
+  mbis_fuzzy_spin 1.4e-8 e, qtaim within 1e-11.
+
+  | tree | wall | jobs/node-hour, steady | median job | p90 job | mean core-s/job | peak node RSS |
+  |---|---|---|---|---|---|---|
+  | trunk | 43408 s | 85.6 | 1122 s | 4834 s | 2651 | 40.8 GB |
+  | branch | 43975 s | 125.9 (1.47x) | 1004 s (1.12x) | 3037 s (1.59x) | 1931 (1.37x) | 41.1 GB |
+
+  Whole-run jobs/hour (13.9 trunk, 13.8 branch) is set by MOBH19_Re4 step37 (41794 s trunk, 42572 s
+  branch): both MBIS fits still run to their caps unconverged in both trees (charge about 43100
+  evaluations, fuzzy refit 21000), so the 2.6 chord and distance rule do not help it.
+- Known slow case (accepted for this PR, 2026-11-30): MOBH23_Ir4 (tm_react) fuzzy refit 35
+  evaluations on trunk, 21000 (cap, 23610 s) on the branch. Trunk's default charge fit did not
+  converge and the tie rule selected the sigma_x0.6 fit with the Ir shells merged 6 -> 5; the
+  branch's default fit converges by the step rule (objective 1.3e-7 higher than trunk's selection)
+  and is selected. Continued 7000 plain cycles past its stop on the charge grid it moves 1.8e-9 e
+  per step (charges 2.3e-7 e in total, objective 5e-12 relative, the Ir width gap fixed at 0.0125,
+  above MBIS_MERGE_DETECT): a nearly flat direction, not an early stop. On the main grid the same
+  direction moves 3.4e-8 e per step, above MBIS_TOL, so the fuzzy refit never meets a rule; trunk's
+  algorithm from the branch's state stalls the same way. Stored values agree with trunk (above).
+  Fix: the MBIS stall stop, first in Phase 3.
+- Review fixes (2026-12-01): a Jacobian that cannot be built counts as a failed chord, so the step
+  rule still applies after two (before, such a fit ran to its cap; no validation job reached it);
+  the band evaluates the EDF density once after its worker threads (nested numba parallel kernels
+  aborted an EDF job on 4 threads under the workqueue layer); the band stats drop points_known
+  (always equal to points_evaluated). 113-job MBIS set and 99-job band set identical to before.
+  Deferred to Phase 3: a "distance" stop with a borrowed Jacobian (fuzzy refit, check fits) can
+  underestimate the distance when the slow mode differs between grids (not seen on the 113-job
+  set); a check fit can borrow a Jacobian built for a merged shell layout.
+
 ## Phase 3: value-changing options (P3)
+
+First (agreed 2026-11-30): the MBIS stall stop, which also takes in the stalled check fit row.
 
 | Option | Prototype gain | What to measure before deciding |
 |---|---|---|
-| MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
-| MBIS stopping rule (agreed 2026-11-27, P1c): replace "no population moves more than 1e-8 e in one step" with a rule that bounds the distance to the fixed point (e.g. step size divided by (1 - estimated contraction rate), or a tighter tolerance once the plain fallback runs) | none (accuracy fix; may cost cycles) | how far stored MBIS charges and fuzzy values move on the 112-job set and openac 440; cycle counts; the Pu nitrate's 3.3e-5 e case; the LRC Re4 job whose charge fit and fuzzy refit both run to their caps unconverged (41432 s of MBIS) |
+| MBIS stall stop (first; agreed 2026-11-30): in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY). Keep the chord retries in later fallback chunks: MOR3_V2 converges by a later chunk's chord (4045 evaluations, 1.2e-10 e from the reference), and without them stops 2.3e-7 e short in 7449 |
+| MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop) | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
+| MBIS stopping rule (agreed 2026-11-27, P1c): done in 2.6 (chord distance rule, ENGINE_VERSION 11). Measured: openac 440 within the accepted fixed-point clusters; the LRC Re4 job still runs both fits to their caps (phase 2b cluster run) | - | - |
+| MBIS map continuity: smooth MBIS_DENCUT and the reach cutoffs so actinide fits stop landing on different members of a fixed-point cluster (2.6 results) | none (reproducibility, up to 3e-4 e on Pu) | changes Multiwfn parity; own ENGINE_VERSION bump |
 | QTAIM: drop seeds within 0.2 Bohr of an earlier seed; stop a seed within 0.03 Bohr of a CP of an earlier stage | 1.4-1.8x fewer Newton evaluations | CP-set changes on the LRC tier 2 set; the 0.0115 Bohr BCP-RCP case |
 | Bond paths: RK2 step 0.10 Bohr (stop radius unchanged) | 3.3x fewer evaluations | end-CP changes; 0 of 1,671 BCPs so far |
 

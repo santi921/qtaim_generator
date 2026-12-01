@@ -304,3 +304,78 @@ def test_esp_failure_drops_a_multiwfn_esp_timing(tmp_path, monkeypatch):
     prov = provenance.load(str(folder))
     assert "other_esp" not in prov["routines"] and "other_esp" not in prov["skipped"]
     assert prov["engines"]["surface_engine"]["failures"] == {"other_esp": 1}
+
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+@pytest.mark.parametrize("name", _fixture_names())
+def test_narrow_band_grid_gives_the_full_grid_mesh(name):
+    """The default narrow band evaluates only the points marching tetrahedra reads: the same
+    vertices and facets as the full grid box, positions and areas within roundoff, and the
+    same result on any thread count."""
+    import numba
+    import numpy as np
+
+    from qtaim_gen.source.core import surface_engine as se
+
+    wfx, basis = se.load_wavefunction(os.path.join(FIXTURES, name, "orca.wfx"))
+    ref = se.molecular_surface(wfx, basis, se.SPACING, band=False)
+    band = se.molecular_surface(wfx, basis, se.SPACING)
+    n0 = numba.get_num_threads()
+    try:
+        numba.set_num_threads(min(2, numba.config.NUMBA_NUM_THREADS))
+        band2 = se.molecular_surface(wfx, basis, se.SPACING)
+    finally:
+        numba.set_num_threads(n0)
+    assert ref["band"] is None
+    assert band["vef_before"] == ref["vef_before"] and band["vef_after"] == ref["vef_after"]
+    assert np.array_equal(band["live"], ref["live"]) and np.array_equal(band["live_tri"], ref["live_tri"])
+    assert np.abs(band["pos"] - ref["pos"]).max() < 1e-12
+    assert np.abs(band["area"] - ref["area"]).max() < 1e-12
+    assert band["volume"] == pytest.approx(ref["volume"], rel=1e-12)
+    for k in ("pos", "live_tri", "area"):
+        assert np.array_equal(band[k], band2[k]), k
+    assert band["volume"] == band2["volume"]
+    assert 0 < band["band"]["points_evaluated"] < 0.5 * band["band"]["points_total"]
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_narrow_band_finds_a_cavity_inside_one_coarse_cell(monkeypatch):
+    """A density pocket between eight atoms with a closed rho < ISOVALUE cavity smaller
+    than one coarse cell and no coarse point in it (the bulky actinide complexes): the
+    coarse cubes never straddle ISOVALUE there, the coarse local minimum seeds it, and
+    the band classifies every grid point as the full box does."""
+    import numpy as np
+
+    from qtaim_gen.source.core import surface_engine as se
+
+    ctr = np.array([0.08, 0.05, -0.06])
+    atoms = ctr + 1.5 * np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
+
+    def rho(pts):
+        base = 0.0272 * np.exp(-((pts[:, None, :] - atoms) ** 2).sum(-1) / 1.44).sum(1)
+        return base * (1.0 - 0.7 * np.exp(-((pts - ctr) ** 2).sum(-1) / 0.45**2))
+
+    def band_values(q, val, known, layout, shape, axes, coords, basis, wfx):
+        ny, nz = shape[1], shape[2]
+        pts = np.stack([axes[0][q // (ny * nz)], axes[1][(q // nz) % ny], axes[2][q % nz]], axis=1)
+        val[q] = rho(pts)
+        known[q] = True
+        return len(q)
+
+    monkeypatch.setattr(se, "_evaluate", lambda pts, *a, **k: (rho(pts), None, None))
+    monkeypatch.setattr(se, "_band_values", band_values)
+    # the cell centre (0, 0, 0) is grid point 26 on each axis, between coarse planes 24 and 28
+    axes = [np.round(-5.2 + 0.2 * np.arange(53), 12)] * 3
+    shape = (53, 53, 53)
+    g = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    full = (rho(g) >= se.ISOVALUE).reshape(shape)
+    cavity = ~full[20:33, 20:33, 20:33]
+    assert 0 < cavity.sum() and not cavity[[4, 8]][:, [4, 8]][:, :, [4, 8]].any()
+    v3, stats = se._band_grid({"coords": atoms}, None, shape, axes, 262144)
+    assert stats["extremum_seeds"] >= 1
+    assert np.array_equal(v3 >= se.ISOVALUE, full)
+    monkeypatch.setattr(se, "BAND_EXTREMUM_FACTOR", 1.0)  # no coarse point qualifies: the old band
+    v3, stats = se._band_grid({"coords": atoms}, None, shape, axes, 262144)
+    assert stats["extremum_seeds"] == 0
+    assert not np.array_equal(v3 >= se.ISOVALUE, full)
