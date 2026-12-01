@@ -370,12 +370,54 @@ Phase 2.6 results (branch perf/phase2b, 2026-11-28), MBIS chord fit and distance
   about 600): the 1e-12 reference fails it too, trunk's step rule passed about 6e-6 short of the
   fixed point. Selection unchanged.
 
+Phase 2b cluster run (2026-11-28/29), trunk (c44a3f8) vs branch, full_set 1, 1 thread per job:
+
+- NERSC Perlmutter, openac 440, 128 x 1: the branch at 3b59c2c lost the ALIE cavity on 9 jobs
+  (phase 2.4 results); rerun at 2f3c5b7 with the extremum seeds. All 440 validated in every tree.
+  Fixed branch vs trunk: no job with an ALIE area or maximum difference above 1e-9 (areas within
+  4.5e-13 Bohr^2); charge.json mbis 1.6e-4 e and mbis_fuzzy_density 3.3e-5 e (the accepted
+  actinide fixed-point clusters, 2.6 results); qtaim within 1e-10. Branch vs fixed branch: only
+  ALIE changed (MBIS, CHELPG and the other charges bitwise).
+
+  | tree | wall | jobs/node-hour | steady | median job | mean core-s/job | peak node RSS |
+  |---|---|---|---|---|---|---|
+  | trunk | 10452 s | 151.5 | 197.9 | 1851 s | 2216 | 111.7 GB |
+  | branch (3b59c2c) | 8007 s | 197.8 (1.31x) | 248.7 (1.26x) | 1499 s | 1743 | 110.9 GB |
+  | fixed branch (2f3c5b7) | 8081 s | 196.0 (1.29x) | 242.8 (1.23x) | 1509 s | 1739 (1.27x) | 108.4 GB |
+
+- LRC lr7, tm_react 168, 56 x 1, branch at 3b59c2c: all 168 validated in both trees. The one ALIE
+  difference (MOBH19_Ru4, 0.39 Bohr^2) is the cavity miss: at 2f3c5b7 its band mesh equals the full
+  box (3 extremum seeds). Otherwise charge.json mbis 4.3e-6 e, mbis_fuzzy_density 1.1e-6 e,
+  mbis_fuzzy_spin 1.4e-8 e, qtaim within 1e-11.
+
+  | tree | wall | jobs/node-hour, steady | median job | p90 job | mean core-s/job | peak node RSS |
+  |---|---|---|---|---|---|---|
+  | trunk | 43408 s | 85.6 | 1122 s | 4834 s | 2651 | 40.8 GB |
+  | branch | 43975 s | 125.9 (1.47x) | 1004 s (1.12x) | 3037 s (1.59x) | 1931 (1.37x) | 41.1 GB |
+
+  Whole-run jobs/hour (13.9 trunk, 13.8 branch) is set by MOBH19_Re4 step37 (41794 s trunk, 42572 s
+  branch): both MBIS fits still run to their caps unconverged in both trees (charge about 43100
+  evaluations, fuzzy refit 21000), so the 2.6 chord and distance rule do not help it.
+- Known slow case (accepted for this PR, 2026-11-30): MOBH23_Ir4 (tm_react) fuzzy refit 35
+  evaluations on trunk, 21000 (cap, 23610 s) on the branch. Trunk's default charge fit did not
+  converge and the tie rule selected the sigma_x0.6 fit with the Ir shells merged 6 -> 5; the
+  branch's default fit converges by the step rule (objective 1.3e-7 higher than trunk's selection)
+  and is selected. Continued 7000 plain cycles past its stop on the charge grid it moves 1.8e-9 e
+  per step (charges 2.3e-7 e in total, objective 5e-12 relative, the Ir width gap fixed at 0.0125,
+  above MBIS_MERGE_DETECT): a nearly flat direction, not an early stop. On the main grid the same
+  direction moves 3.4e-8 e per step, above MBIS_TOL, so the fuzzy refit never meets a rule; trunk's
+  algorithm from the branch's state stalls the same way. Stored values agree with trunk (above).
+  Fix: the MBIS stall stop, first in Phase 3.
+
 ## Phase 3: value-changing options (P3)
+
+First (agreed 2026-11-30): the MBIS stall stop, which also takes in the stalled check fit row.
 
 | Option | Prototype gain | What to measure before deciding |
 |---|---|---|
-| MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
-| MBIS stopping rule (agreed 2026-11-27, P1c): done in 2.6 (chord distance rule, ENGINE_VERSION 11); still to measure on the cluster: openac 440 and the LRC Re4 job whose charge fit and fuzzy refit both ran to their caps unconverged (41432 s of MBIS) | - | - |
+| MBIS stall stop (first; agreed 2026-11-30): in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY) |
+| MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop) | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
+| MBIS stopping rule (agreed 2026-11-27, P1c): done in 2.6 (chord distance rule, ENGINE_VERSION 11). Measured: openac 440 within the accepted fixed-point clusters; the LRC Re4 job still runs both fits to their caps (phase 2b cluster run) | - | - |
 | MBIS map continuity: smooth MBIS_DENCUT and the reach cutoffs so actinide fits stop landing on different members of a fixed-point cluster (2.6 results) | none (reproducibility, up to 3e-4 e on Pu) | changes Multiwfn parity; own ENGINE_VERSION bump |
 | QTAIM: drop seeds within 0.2 Bohr of an earlier seed; stop a seed within 0.03 Bohr of a CP of an earlier stage | 1.4-1.8x fewer Newton evaluations | CP-set changes on the LRC tier 2 set; the 0.0115 Bohr BCP-RCP case |
 | Bond paths: RK2 step 0.10 Bohr (stop radius unchanged) | 3.3x fewer evaluations | end-CP changes; 0 of 1,671 BCPs so far |
