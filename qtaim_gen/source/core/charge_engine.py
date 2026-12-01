@@ -1213,15 +1213,16 @@ def _mbis_converged(step, mshell, pop, sig, qbase, tol=None, maxcyc=None, histor
     MBIS_CHORD_NEAR of near's state (near = (pop, sig, solver): a check fit borrowing
     the default fit's Jacobian), the fit switches to _mbis_chord, converged when its
     distance estimate is below tol ("distance" rule). A chord that gives up hands its
-    state back to the accelerated iteration; after two failed chords the step rule
-    applies. start: a solver to try the chord with from the first iterate (the fuzzy
-    refit, starting from the charge fit with its Jacobian). record (a dict) receives
-    the rule met ("distance", "step", or None) and the solver of a converged chord."""
+    state back to the accelerated iteration; after two failed chords (a Jacobian that
+    cannot be built counts as one) the step rule applies. start: a solver to try the
+    chord with from the first iterate (the fuzzy refit, starting from the charge fit
+    with its Jacobian). record (a dict) receives the rule met ("distance", "step", or
+    None), the solver of a converged chord and the chord tries used ("tries")."""
     tol = MBIS_TOL if tol is None else tol
     maxcyc = MBIS_MAXCYC if maxcyc is None else maxcyc
     history = MBIS_ANDERSON if history is None else history
     rec = record if record is not None else {}
-    rec.update(rule=None, solver=None)
+    rec.update(rule=None, solver=None, tries=0)
     act = np.zeros(pop.shape, dtype=bool)
     for a, m in enumerate(mshell):
         act[a, :m] = True
@@ -1246,14 +1247,17 @@ def _mbis_converged(step, mshell, pop, sig, qbase, tol=None, maxcyc=None, histor
         with np.errstate(divide="ignore", invalid="ignore"):
             dsig = np.where(sn[act] > 0, np.abs(sn[act] - s[act]) / sn[act], 0.0).max()
         if jac is not None and tries < 2 and icyc < maxcyc:
-            solver = None
+            solver, switch = None, False
             if (near is not None and near[2] is not None and tries == 0
                     and _mbis_logdist(mshell, pn, sn, near[0], near[1]) < MBIS_CHORD_NEAR):
-                solver = near[2]
+                solver, switch = near[2], True
             elif max(dpop, dsig) < MBIS_CHORD_SWITCH:
-                solver = jac(mshell, pn, sn)
+                solver, switch = jac(mshell, pn, sn), True
+            # a Jacobian that cannot be built (a live shell the map gives no population) counts
+            # as a failed chord, so the step rule still applies after two
+            tries += switch
+            rec["tries"] = tries
             if solver is not None:
-                tries += 1
                 (p, s, k), ok = _mbis_chord(step, mshell, pn, sn, solver, tol, maxcyc - icyc)
                 icyc += k
                 if ok:

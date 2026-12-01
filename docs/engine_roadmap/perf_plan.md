@@ -408,6 +408,14 @@ Phase 2b cluster run (2026-11-28/29), trunk (c44a3f8) vs branch, full_set 1, 1 t
   direction moves 3.4e-8 e per step, above MBIS_TOL, so the fuzzy refit never meets a rule; trunk's
   algorithm from the branch's state stalls the same way. Stored values agree with trunk (above).
   Fix: the MBIS stall stop, first in Phase 3.
+- Review fixes (2026-12-01): a Jacobian that cannot be built counts as a failed chord, so the step
+  rule still applies after two (before, such a fit ran to its cap; no validation job reached it);
+  the band evaluates the EDF density once after its worker threads (nested numba parallel kernels
+  aborted an EDF job on 4 threads under the workqueue layer); the band stats drop points_known
+  (always equal to points_evaluated). 113-job MBIS set and 99-job band set identical to before.
+  Deferred to Phase 3: a "distance" stop with a borrowed Jacobian (fuzzy refit, check fits) can
+  underestimate the distance when the slow mode differs between grids (not seen on the 113-job
+  set); a check fit can borrow a Jacobian built for a merged shell layout.
 
 ## Phase 3: value-changing options (P3)
 
@@ -415,7 +423,7 @@ First (agreed 2026-11-30): the MBIS stall stop, which also takes in the stalled 
 
 | Option | Prototype gain | What to measure before deciding |
 |---|---|---|
-| MBIS stall stop (first; agreed 2026-11-30): in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY) |
+| MBIS stall stop (first; agreed 2026-11-30): in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY). Keep the chord retries in later fallback chunks: MOR3_V2 converges by a later chunk's chord (4045 evaluations, 1.2e-10 e from the reference), and without them stops 2.3e-7 e short in 7449 |
 | MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop) | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
 | MBIS stopping rule (agreed 2026-11-27, P1c): done in 2.6 (chord distance rule, ENGINE_VERSION 11). Measured: openac 440 within the accepted fixed-point clusters; the LRC Re4 job still runs both fits to their caps (phase 2b cluster run) | - | - |
 | MBIS map continuity: smooth MBIS_DENCUT and the reach cutoffs so actinide fits stop landing on different members of a fixed-point cluster (2.6 results) | none (reproducibility, up to 3e-4 e on Pu) | changes Multiwfn parity; own ENGINE_VERSION bump |

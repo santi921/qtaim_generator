@@ -336,7 +336,7 @@ def test_narrow_band_grid_gives_the_full_grid_mesh(name):
     for k in ("pos", "live_tri", "area"):
         assert np.array_equal(band[k], band2[k]), k
     assert band["volume"] == band2["volume"]
-    assert 0 < band["band"]["points_known"] < 0.5 * band["band"]["points_total"]
+    assert 0 < band["band"]["points_evaluated"] < 0.5 * band["band"]["points_total"]
 
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")

@@ -550,18 +550,21 @@ def _band_values(q, val, known, layout, shape, axes, coords, basis, wfx):
         n = glen[groups]
         cols = np.arange(n.sum()) + np.repeat(gs[groups] - (np.cumsum(n) - n), n)
         prim = _primitive_block(blk, coords, groups, gc, ga, gs, ge, basis["lmn"], len(cols))
-        rho = ((prim @ ct[cols]) ** 2) @ occ
-        if len(wfx["edf_center"]):
-            rho = rho + _edf(blk, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
-        val[idx] = rho
+        val[idx] = ((prim @ ct[cols]) ** 2) @ occ
         known[idx] = True
         return len(idx)
 
     nth = numba.get_num_threads()
     if nth == 1 or len(ub) == 1:
-        return sum(one(j) for j in range(len(ub)))
-    with ThreadPoolExecutor(nth) as pool:
-        return sum(pool.map(one, range(len(ub))))
+        n = sum(one(j) for j in range(len(ub)))
+    else:
+        with ThreadPoolExecutor(nth) as pool:
+            n = sum(pool.map(one, range(len(ub))))
+    if len(wfx["edf_center"]):
+        # once, outside the worker threads: _edf is a numba parallel kernel
+        pts = np.stack([axes[0][q // (ny * nz)], axes[1][(q // nz) % ny], axes[2][q % nz]], axis=1)
+        val[q] += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
+    return n
 
 
 def _cube_count(mask):
@@ -646,7 +649,7 @@ def _band_grid(wfx, basis, shape, axes, chunk_points):
             continue
         v3 = val.reshape(shape)
         v3[unk & has_in[lab]] = 1.0
-        return v3, {"points_evaluated": int(evaluated), "points_known": int(known.sum()), "points_total": npts,
+        return v3, {"points_evaluated": int(evaluated), "points_total": npts,
                     "coarse_points": int(crho.size), "extremum_seeds": int(len(extrema))}
 
 

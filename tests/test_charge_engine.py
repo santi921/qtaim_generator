@@ -867,3 +867,27 @@ def test_mbis_chord_meets_the_distance_rule_closer_than_the_step_rule():
     assert np.abs(new[2] - ref[2]).max() < 1e-8
     assert np.abs(new[2] - ref[2]).max() <= np.abs(old[2] - ref[2]).max()
     assert new[4] < old[4]
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_mbis_jacobian_that_cannot_be_built_still_lets_the_step_rule_apply():
+    """A Jacobian request that returns None (a live shell the map gives no population)
+    counts as a failed chord: after two the step rule applies and, no chord having run,
+    the fit is the plain accelerated one, bit for bit."""
+    import numpy as np
+
+    from qtaim_gen.source.core import charge_engine as CE
+
+    grel, coords, td, atnums, qbase = _mbis_grid_density(os.path.join(FIXTURES, "XeCl4_step2_0_1", "orca.wfx"))
+    pairs = CE.mbis_pairs(grel, coords, td, atnums)
+    step = lambda mm, pp, ss: CE._mbis_step(td, pairs, mm, pp, ss)  # noqa: E731
+    calls = []
+    none_jac = lambda mm, pp, ss: calls.append(1)  # noqa: E731
+    m0, p0, s0 = CE.mbis_guesses(atnums)[0][1]
+    rec = {}
+    new = CE._mbis_converged(step, m0, p0, s0, qbase, jac=none_jac, record=rec)
+    old = CE._mbis_converged(step, m0, p0, s0, qbase)
+    assert rec["rule"] == "step" and rec["tries"] == 2 and len(calls) == 2
+    assert new[4] == old[4] < CE.MBIS_MAXCYC
+    assert np.array_equal(new[2], old[2]) and np.array_equal(new[3], old[3])
+
