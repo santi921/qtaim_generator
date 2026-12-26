@@ -115,6 +115,11 @@ def fit_scalers_on_lmdbs(
 
     feature_scaler.finalize()
     label_scaler.finalize()
+    if total_fit > 0:
+        from qtaim_gen.source.core.converter import _validate_and_log_scaler
+
+        _validate_and_log_scaler(feature_scaler, "feature")
+        _validate_and_log_scaler(label_scaler, "label")
     print(f"Scalers fitted on {total_fit} train graphs")
     return feature_scaler, label_scaler
 
@@ -144,6 +149,11 @@ def apply_scalers_to_lmdb_inplace(
     Returns:
         Count of scaled graphs.
     """
+    from qtaim_gen.source.core.converter import _validate_and_log_scaler
+
+    _validate_and_log_scaler(feature_scaler, "feature")
+    _validate_and_log_scaler(label_scaler, "label")
+
     tmp_path = lmdb_path + ".scaling.tmp"
     # Clean any stale temp from a prior crash.
     for p in (tmp_path, tmp_path + "-lock"):

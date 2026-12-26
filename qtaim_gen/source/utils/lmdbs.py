@@ -655,13 +655,15 @@ def parse_fuzzy_data(dict_fuzzy: dict, n_atoms: int, fuzzy_filter: Optional[List
         if fuzzy_filter is not None and fuzzy_type not in fuzzy_filter:
             continue
 
-        # extract and remove global keys 'sum' and 'abs_sum' if present
+        # extract global keys 'sum' and 'abs_sum' if present without mutating caller's dict
         for gk in ("sum", "abs_sum"):
             if gk in payload:
-                global_fuzzy_feats[f"fuzzy_{fuzzy_type}_{gk}"] = float(payload.pop(gk))
+                global_fuzzy_feats[f"fuzzy_{fuzzy_type}_{gk}"] = float(payload[gk])
 
         # atom-level entries: keys like '1_xxx', '2_yyy' -> parse once and assign
         for k, v in payload.items():
+            if k in ("sum", "abs_sum"):
+                continue
             try:
                 idx = int(k.split("_")[0]) - 1
             except Exception:

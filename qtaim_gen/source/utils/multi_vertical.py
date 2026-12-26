@@ -23,6 +23,7 @@ from qtaim_gen.source.utils.splits import (
     SplitConfig,
     assign_formula_to_split,
     build_formula_map_from_structure_lmdb,
+    partition_keys_random,
 )
 
 # Type alias for the split assignment structure
@@ -163,7 +164,13 @@ class SplitPlan:
 
 # Keys that must match across all verticals for graph schema compatibility
 _SCHEMA_KEYS = ("keys_data", "keys_target", "bonding_scheme")
-_FILTER_KEYS = ("charge_filter", "fuzzy_filter", "bond_filter", "other_filter")
+_FILTER_KEYS = ("charge_filter", "fuzzy_filter", "bond_filter", "other_filter", "orca_filter")
+_DEFAULTED_SCHEMA_KEYS = (
+    ("fill_missing_schemes", False),
+    ("charge_dipole_global", True),
+    ("bond_cutoff", None),
+    ("bond_list_definition", "fuzzy"),
+)
 
 
 def validate_schema_compatibility(
@@ -198,6 +205,20 @@ def validate_schema_compatibility(
             if ref_val != cur_val:
                 raise ValueError(
                     f"Filter mismatch on '{key}' between verticals "
+                    f"'{ref_name}' and '{name}':\n"
+                    f"  {ref_name}: {ref_val}\n"
+                    f"  {name}: {cur_val}"
+                )
+        for key, default in _DEFAULTED_SCHEMA_KEYS:
+            if key in ("fill_missing_schemes", "charge_dipole_global"):
+                ref_val = bool(ref_cfg.get(key, default))
+                cur_val = bool(cfg.get(key, default))
+            else:
+                ref_val = ref_cfg.get(key, default)
+                cur_val = cfg.get(key, default)
+            if ref_val != cur_val:
+                raise ValueError(
+                    f"Schema mismatch on '{key}' between verticals "
                     f"'{ref_name}' and '{name}':\n"
                     f"  {ref_name}: {ref_val}\n"
                     f"  {name}: {cur_val}"
@@ -279,18 +300,23 @@ def plan_phase(config: MultiVerticalPipelineConfig) -> SplitPlan:
 
     for vert in config.verticals:
         fmap = all_formula_maps[vert.name]
-        vert_assignment: dict[str, list[str]] = {s: [] for s in SPLIT_NAMES}
-
         excl = exclusion.get(vert.name, set())
-        n_excluded = 0
-        for key, formula in fmap.items():
-            if key in excl:
-                n_excluded += 1
-                continue
-            split = assign_formula_to_split(
-                formula, config.split_config.ratios, config.split_config.seed
-            )
-            vert_assignment[split].append(key)
+
+        if config.split_config.method == "random":
+            eligible_keys = [k for k in fmap if k not in excl]
+            n_excluded = len(fmap) - len(eligible_keys)
+            vert_assignment = partition_keys_random(eligible_keys, config.split_config)
+        else:
+            vert_assignment = {s: [] for s in SPLIT_NAMES}
+            n_excluded = 0
+            for key, formula in fmap.items():
+                if key in excl:
+                    n_excluded += 1
+                    continue
+                split = assign_formula_to_split(
+                    formula, config.split_config.ratios, config.split_config.seed
+                )
+                vert_assignment[split].append(key)
 
         assignment[vert.name] = vert_assignment
         excluded_per_vertical[vert.name] = n_excluded

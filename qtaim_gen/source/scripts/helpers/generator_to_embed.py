@@ -41,9 +41,6 @@ Example config (lmdb_config.json):
     "bond_cutoff": 0.3,
     "bond_list_definition": "fuzzy",
     "missing_data_strategy": "skip",
-    "sentinel_value": null,
-    "charge_filter": null,
-    "fuzzy_filter": null,
     "other_filter": null,
     "save_scaler": true,
     "filter_list": ["length", "scaled"],
@@ -54,8 +51,8 @@ Example config (lmdb_config.json):
 
 charge: 'hirshfeld', 'adch', 'cm5', 'becke'
 fuzzy_full: 'becke_fuzzy_density', 'hirsh_fuzzy_density', 'hirsh_fuzzy_spin', 'becke_fuzzy_spin'
-qtaim: "eta", "lol",
-other: 'mpp_full', 'sdp_full', 'mpp_heavy', 'sdp_heavy', 'ESP_Volume', 'ESP_Surface_Density', 'ESP_Minimal_value', 'ESP_Maximal_value', 'ESP_Overall_surface_area', 'ESP_Positive_surface_area
+qtaim: 'eta', 'lol', 'density_all', 'lap_e_density'
+other: 'mpp_full', 'sdp_full', 'mpp_heavy', 'sdp_heavy', 'ALIE_Volume', 'ALIE_Minimal_value', 'ALIE_Maximal_value'
 
 Usage:
     python generator_to_embed.py --config_path ./lmdb_config.json --converter general
@@ -120,7 +117,7 @@ def scale_split_lmdbs(converter, split_paths: dict[str, str]) -> None:
         print(f"  Scaled {count} graphs in {split_name}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Convert qtaim_generator LMDB files to qtaim_embed graph format",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -165,7 +162,7 @@ Converter types:
         help="Enable train/val/test splitting of the output LMDB",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     config_path = str(args.config_path)
 
     # Parse config (passes split flag for sharding validation)

@@ -7,57 +7,56 @@ def get_include_exclude_indices(
     feat_names: Dict[str, List[str]], target_dict: Dict[str, List[str]]
 ) -> Dict[str, Dict[str, Union[List[int], List[str]]]]:
     """
-    Get the indices of the features to include and exclude.
+    Get the indices of the features to include (labels) and exclude (inputs).
+
+    Preserves the exact column order specified in ``target_dict[node_type]`` for
+    ``include_locs`` and ``include_names`` so multi-target regression labels
+    align 1-to-1 with ``target_dict`` metadata.
 
     Args:
-        feat_names (Dict[str, List[str]]): Dictionary of feature names.
-        target_dict (Dict[str, List[str]]): Dictionary of target features.
+        feat_names (Dict[str, List[str]]): Dictionary of feature names per node type.
+        target_dict (Dict[str, List[str]]): Dictionary of target feature names per node type.
 
     Returns:
         Dict[str, Dict[str, Union[List[int], List[str]]]]:
             A dictionary containing include and exclude indices and names.
     """
-    target_locs = {}
+    target_dict = target_dict or {}
     for node_type, value_list in target_dict.items():
-        if node_type not in target_locs:
-            target_locs[node_type] = []
-
-        for value in value_list:
-            target_locs[node_type].append(feat_names[node_type].index(value))
+        if value_list and node_type not in feat_names:
+            raise ValueError(
+                f"Target node_type '{node_type}' not present in feat_names {list(feat_names.keys())}"
+            )
 
     include_locs, exclude_locs = {}, {}
     include_names, exclude_names = {}, {}
 
     for node_type, value_list in feat_names.items():
+        targets = target_dict.get(node_type, [])
+        if targets:
+            locs = [value_list.index(value) for value in targets]
+            include_locs[node_type] = locs
+            include_names[node_type] = list(targets)
+            target_idx_set = set(locs)
+        else:
+            target_idx_set = set()
+
+        excl_i = []
+        excl_n = []
         for i, value in enumerate(value_list):
-            if node_type in target_locs.keys():
-                if i in target_locs[node_type]:
-                    if node_type not in include_names:
-                        include_names[node_type] = []
-                        include_locs[node_type] = []
+            if i not in target_idx_set:
+                excl_i.append(i)
+                excl_n.append(value)
+        if excl_i or node_type in include_names:
+            exclude_locs[node_type] = excl_i
+            exclude_names[node_type] = excl_n
 
-                    include_locs[node_type].append(i)
-                    include_names[node_type].append(value)
-                else:
-                    if node_type not in exclude_names:
-                        exclude_names[node_type] = []
-                        exclude_locs[node_type] = []
-                    exclude_locs[node_type].append(i)
-                    exclude_names[node_type].append(value)
-            else:
-                if node_type not in exclude_names:
-                    exclude_names[node_type] = []
-                    exclude_locs[node_type] = []
-                exclude_locs[node_type].append(i)
-                exclude_names[node_type].append(value)
-
-    info_dict = {
+    return {
         "include_locs": include_locs,
         "exclude_locs": exclude_locs,
         "include_names": include_names,
         "exclude_names": exclude_names,
     }
-    return info_dict
 
 
 def split_graph_labels(
@@ -74,24 +73,14 @@ def split_graph_labels(
     (exclude_locs) as 'feat'.
 
     Works with PyG HeteroData: features are at graph[node_type].feat.
-
-    Args:
-        graph (Any): The PyG HeteroData graph.
-        include_names (Dict[str, List[str]]): Names of features to include in labels.
-        include_locs (Dict[str, List[int]]): Indices of features to include in labels.
-        exclude_locs (Dict[str, List[int]]): Indices of features to exclude from labels.
-
-    Returns:
-        None
     """
     for ntype in list(graph.node_types):
         if not hasattr(graph[ntype], "feat"):
             continue
         feat_tensor = graph[ntype].feat
         if ntype in include_names:
-            graph[ntype].feat = feat_tensor[:, exclude_locs[ntype]]
+            graph[ntype].feat = feat_tensor[:, exclude_locs.get(ntype, [])]
             graph[ntype].labels = feat_tensor[:, include_locs[ntype]]
-        # node types not in include_names keep their feat unchanged
 
 
 def initialize_grapher(

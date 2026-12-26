@@ -218,6 +218,45 @@ class TestSchemaCompatibility:
         configs = {"a": {"keys_data": {"atom": ["x"]}}}
         validate_schema_compatibility(configs)  # should not raise
 
+    def test_mismatched_orca_filter(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "orca_filter": ["homo_eh"]},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "orca_filter": ["lumo_eh"]},
+        }
+        with pytest.raises(ValueError, match="orca_filter"):
+            validate_schema_compatibility(configs)
+
+    def test_mismatched_fill_missing_schemes(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "fill_missing_schemes": True},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="fill_missing_schemes"):
+            validate_schema_compatibility(configs)
+
+    def test_mismatched_charge_dipole_global(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "charge_dipole_global": False},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="charge_dipole_global"):
+            validate_schema_compatibility(configs)
+
+    def test_mismatched_bond_cutoff_and_definition(self):
+        configs_cutoff = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_cutoff": 0.3},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_cutoff": 0.5},
+        }
+        with pytest.raises(ValueError, match="bond_cutoff"):
+            validate_schema_compatibility(configs_cutoff)
+
+        configs_def = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_list_definition": "ibsi"},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="bond_list_definition"):
+            validate_schema_compatibility(configs_def)
+
 
 # ---------------------------------------------------------------------------
 # Plan phase (integration with real-ish LMDB fixtures)
@@ -487,6 +526,25 @@ class TestPlanPhase:
         assert "H" in plan.global_element_set
         assert "C" in plan.global_element_set
         assert "O" in plan.global_element_set
+
+    def test_plan_phase_random_split_partitions_identical_formulas(self, tmp_path):
+        """P2-BUG-01 regression: split_method='random' partitions keys randomly, not by formula."""
+        lmdb_path = str(tmp_path / "same_formula_geom.lmdb")
+        _create_structure_lmdb(lmdb_path, {f"k{i}": "H2 O1" for i in range(10)})
+        cfg_path = _create_converter_config(tmp_path, "v1", lmdb_path)
+
+        config = MultiVerticalPipelineConfig(
+            output_dir=str(tmp_path / "output_random"),
+            verticals=(VerticalConfig(name="v1", converter_config=cfg_path),),
+            split_config=SplitConfig(method="random", ratios=(0.8, 0.1, 0.1), seed=42),
+        )
+        plan = plan_phase(config)
+
+        # Composition splitting would place all 10 H2O keys in one split;
+        # random splitting distributes 8 / 1 / 1.
+        assert len(plan.assignment["v1"]["train"]) == 8
+        assert len(plan.assignment["v1"]["val"]) == 1
+        assert len(plan.assignment["v1"]["test"]) == 1
 
 
 # ---------------------------------------------------------------------------
