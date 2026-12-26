@@ -558,7 +558,7 @@ def parse_config_gen_to_embed(
 
 
 # charge schemes whose records carry a molecular dipole (charge_<scheme>_dipole_mag)
-CHARGE_DIPOLE_SCHEMES = ("hirshfeld", "adch", "cm5", "becke", "vdd")
+CHARGE_DIPOLE_SCHEMES = ("hirshfeld", "adch", "cm5", "becke", "vdd", "ddec6")
 
 
 def parse_charge_data( 

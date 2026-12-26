@@ -88,10 +88,9 @@ def setup_logger(lmdb_path: str, logger_name: str = "Converter") -> logging.Logg
     logger.handlers = []
     logger.setLevel(logging.DEBUG)
     
-    # Create logs directory if it doesn't exist
+    # Create logs directory if it doesn't exist (race-safe across shard workers)
     logs_dir = os.path.join(lmdb_path, "logs")
-    if not os.path.exists(logs_dir):
-        os.makedirs(logs_dir)
+    os.makedirs(logs_dir, exist_ok=True)
     
     # Create file handler - use provided logger_name (sanitize extension if present)
     base_name = os.path.splitext(logger_name)[0]
@@ -168,6 +167,12 @@ def _validate_and_log_scaler(scaler, name, logger=None):
                 _validate_and_log_scaler(sub, f"{name}.{sub_attr}", logger)
         return
 
+    if getattr(scaler, "features_tf", False) and not scaler._std:
+        raise RuntimeError(
+            f"{name} scaler has empty _std (unfitted or unfinalized scaler). "
+            "Refusing to apply."
+        )
+
     bad = []
     for nt, std in scaler._std.items():
         finite = torch.isfinite(std)
@@ -199,8 +204,11 @@ class Converter:
         self.restart = config_dict["restart"]
         self._processed_source_keys: set = set()
         self.existing_keys: set = set()
+        self.existing_skipped_keys: set = set()
         self.existing_graph_count: int = 0
+        self.has_schema_meta: bool = False
         self.scaled: bool = False
+        self._closed_sources: bool = False
         
         
         # Setup logging
@@ -210,19 +218,14 @@ class Converter:
         )
 
         # keys
-        self.keys_data = {
-            "atom": [],
-            "bond": [],
-            "global": [],
-        }
-        self.keys_target = {
-            "atom": [],
-            "bond": [],
-            "global": [],
-        }
+        config_dict.setdefault("keys_data", {})
+        config_dict.setdefault("keys_target", {})
+        for nt in ("atom", "bond", "global"):
+            config_dict["keys_data"].setdefault(nt, [])
+            config_dict["keys_target"].setdefault(nt, [])
 
-        self.keys_target = config_dict.get("keys_target", self.keys_target)
-        self.keys_data = config_dict.get("keys_data", self.keys_data)
+        self.keys_target = config_dict["keys_target"]
+        self.keys_data = config_dict["keys_data"]
         # a config written before the drop still lists the field; the grapher would expect it
         for node_type in ("atom", "bond"):
             self.keys_data[node_type] = [
@@ -270,32 +273,29 @@ class Converter:
 
         if self.total_shards > 1:
             self.logger.info(f"Sharding enabled: shard {self.shard_index + 1} of {self.total_shards}")
-            if self.auto_merge and self.shard_index == self.total_shards - 1:
-                self.logger.info("Auto-merge enabled: will merge all shards after processing")
+            if self.auto_merge:
+                self.logger.info("Auto-merge enabled: last completed shard will merge all shards")
 
         ####################### Element Set ########################
         if "element_set" in self.config_dict.keys():
             element_set = self.config_dict["element_set"]
         else:
-            if self.single_lmdb_in:
-                #print("geom_lmdb locs", self.lmdb_dict["geom_lmdb"]["env"])
-                element_set = get_elements_from_structure_lmdb(
-                    self.lmdb_dict["geom_lmdb"]["env"]
-
+            geom_info = self.lmdb_dict["geom_lmdb"]
+            if "lmdb_paths" in geom_info:
+                element_set = get_elements_from_structure_lmdb_folder_list(
+                    geom_info["lmdb_paths"]
                 )
             else:
-                element_set = get_elements_from_structure_lmdb_folder_list(
-                    self.lmdb_dict["geom_lmdb"]["lmdb_paths"]
-                )
+                element_set = get_elements_from_structure_lmdb(geom_info["env"])
         #print(f"Element set: {element_set}")
         self.element_set = sorted(list(element_set))
         self.logger.info(f"Element set: {self.element_set}")
 
 
         ####################### LMDB Dir Stuff ########################
-        # make directory for lmdb
+        # make directory for lmdb (race-safe across shard workers)
         if not os.path.exists(self.config_dict["lmdb_path"]):
-            os.makedirs(self.config_dict["lmdb_path"])
+            os.makedirs(self.config_dict["lmdb_path"], exist_ok=True)
             self.logger.info(f"Created LMDB directory: {self.config_dict['lmdb_path']}")
 
         if "filter_list" not in self.config_dict.keys():
@@ -315,22 +315,46 @@ class Converter:
             self.config_dict["lmdb_path"],
             lmdb_name if lmdb_name.endswith(".lmdb") else f"{lmdb_name}.lmdb"
         )
+        self._skipped_sidecar = f"{self.file}.skipped_keys.json"
 
-        if os.path.exists(self.file) and not (self.restart):
-            os.remove(self.file)
-            self.logger.info(f"Removed existing LMDB file: {self.file}")
-            # also remove locked files if they exist
-            lock_file = self.file + "-lock"
-            if os.path.exists(lock_file):
-                os.remove(lock_file)
-                self.logger.info(f"Removed existing LMDB lock file: {lock_file}")
+        if not self.restart:
+            for stale_path in (self.file, self.file + "-lock", self._skipped_sidecar):
+                if os.path.exists(stale_path):
+                    os.remove(stale_path)
+                    self.logger.info(f"Removed existing file: {stale_path}")
+            if self.total_shards > 1:
+                done_path = os.path.join(
+                    self.config_dict["lmdb_path"], f"shard_{self.shard_index}.done"
+                )
+                if os.path.exists(done_path):
+                    os.remove(done_path)
+                merge_lock = os.path.join(
+                    os.path.dirname(os.path.normpath(self.config_dict["lmdb_path"])),
+                    ".auto_merge.lock",
+                )
+                if os.path.exists(merge_lock):
+                    try:
+                        os.remove(merge_lock)
+                    except OSError:
+                        pass
 
         existed_before_open = os.path.exists(self.file)
         self.db = self.connect_db(self.file)
         self.logger.info(f"Connected to output LMDB: {self.file}")
 
         if self.restart and existed_before_open:
+            if os.path.isfile(self._skipped_sidecar):
+                try:
+                    with open(self._skipped_sidecar, "r") as sfh:
+                        self.existing_skipped_keys = set(json.load(sfh).get("skipped_keys", []))
+                except Exception:
+                    self.existing_skipped_keys = set()
+
             with self.db.begin(write=False) as txn:
+                self.has_schema_meta = (
+                    txn.get(b"feature_names") is not None
+                    and txn.get(b"target_dict") is not None
+                )
                 psk_raw = txn.get(b"processed_source_keys")
                 if psk_raw is not None:
                     self.existing_keys = set(pickle.loads(psk_raw))
@@ -430,19 +454,48 @@ class Converter:
                 self.logger.info(f"Connecting to single LMDB file: {lmdb_path} (key: {key})")
                 lmdb_dict[key] = self.connect_db(lmdb_path, with_meta=True)
 
-        if self.single_lmdb_in:
-            assert (
-                lmdb_dict[key]["env"].stat()["entries"] > 0
-            ), f"The LMDB file is empty: {lmdb_dict[key]}"
-        else:
-            for key in lmdb_dict.keys():
+        for key, info in lmdb_dict.items():
+            if "env" in info:
                 assert (
-                    lmdb_dict[key]["num_samples"] > 0
-                ), f"The LMDB file is empty: {lmdb_dict[key]}"
+                    info["env"].stat()["entries"] > 0
+                ), f"The LMDB file is empty: {info}"
+            else:
+                assert (
+                    info["num_samples"] > 0
+                ), f"The LMDB folder is empty: {info}"
 
         self.logger.info(f"Successfully loaded {len(lmdb_dict)} LMDB source(s)")
         return lmdb_dict
 
+    def close(self) -> None:
+        """Close open source and output LMDB environments idempotently."""
+        if getattr(self, "_closed_sources", False):
+            return
+        self._closed_sources = True
+        for info in getattr(self, "lmdb_dict", {}).values():
+            if isinstance(info, dict):
+                if "env" in info:
+                    try:
+                        info["env"].close()
+                    except Exception:
+                        pass
+                for sub in info.get("envs", ()):
+                    try:
+                        sub["env"].close()
+                    except Exception:
+                        pass
+        db = getattr(self, "db", None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def connect_db(
         self,
@@ -451,7 +504,33 @@ class Converter:
         with_meta=False,
         skip_keys=("length", "scaled"),
     ):
-        env = lmdb.open(
+        if with_meta:
+            env = lmdb.open(
+                str(lmdb_path),
+                subdir=False,
+                readonly=True,
+                lock=False,
+                readahead=True,
+                meminit=False,
+                max_readers=126,
+            )
+            _keys = []
+            with env.begin(write=False) as txn:
+                raw_len = txn.get(b"length")
+                length_entry = pickle.loads(raw_len) if raw_len is not None else None
+                for key, _ in txn.cursor():
+                    if key not in _CONVERTER_META_KEYS and key.decode("ascii") not in skip_keys:
+                        _keys.append(key)
+            if length_entry is None:
+                length_entry = len(_keys)
+            return {
+                "env": env,
+                "keys": _keys,
+                "num_samples": length_entry,
+                "lmdb_path": lmdb_path,
+            }
+
+        return lmdb.open(
             str(lmdb_path),
             subdir=False,
             readonly=False,
@@ -462,26 +541,6 @@ class Converter:
             map_async=True,
             map_size=map_size,
         )
-        if with_meta:
-            length_entry = env.begin().get("length".encode("ascii"))
-            length_entry = pickle.loads(length_entry) if length_entry is not None else None
-            _keys = []
-            with env.begin(write=False) as txn:
-                cursor = txn.cursor()
-                for key, _ in cursor:
-                    if key not in _CONVERTER_META_KEYS and key.decode("ascii") not in skip_keys:
-                        _keys.append(key)
-
-            if length_entry is None:
-                length_entry = len(_keys)
-
-            return {
-                "env": env,
-                "keys": _keys,
-                "num_samples": length_entry,
-                "lmdb_path": lmdb_path,
-            }
-        return env
 
 
     def connect_folder_of_dbs(self, db_path, key=None, skip_keys=("length", "scaled")):
@@ -633,26 +692,38 @@ class Converter:
             return
 
         if self.config_dict["chunk"] == -1:
+            from qtaim_gen.source.utils.scaling import apply_scalers_to_lmdb_inplace
+
+            probe_env = lmdb.open(
+                self.file, subdir=False, readonly=True, lock=False, meminit=False
+            )
+            try:
+                with probe_env.begin(write=False) as rtxn:
+                    scaled_raw = rtxn.get(b"scaled")
+                    if scaled_raw is not None and bool(pickle.loads(scaled_raw)):
+                        self.scaled = True
+                        self.logger.info("Graphs are already scaled. Skipping scaling.")
+                        return None
+                    total_entries = rtxn.stat()["entries"]
+            finally:
+                probe_env.close()
+
             self.logger.info("Starting graph scaling...")
             _validate_and_log_scaler(self.feature_scaler_iterative, "feature", self.logger)
             _validate_and_log_scaler(self.label_scaler_iterative, "label", self.logger)
-            db = lmdb.open(
+            scaled_count = apply_scalers_to_lmdb_inplace(
                 self.file,
-                map_size=int(1099511627776 * 2),
-                subdir=False,
-                meminit=False,
-                map_async=True,
+                self.feature_scaler_iterative,
+                self.label_scaler_iterative,
+                set(self.skip_keys) | set(self.config_dict.get("filter_list", ["length", "scaled"])),
             )
-
-            ret_dict = self.scale_graphs_single(
-                lmdb_file=db,
-                label_scaler=self.label_scaler_iterative,
-                feature_scaler=self.feature_scaler_iterative,
-                return_info=return_info,
-            )
-            db.close()
+            self.scaled = True
+            self.logger.info(f"Scaled {scaled_count} graphs.")
             if return_info:
-                return ret_dict
+                return {
+                    "scaled_count": scaled_count,
+                    "total_count": total_entries,
+                }
 
             self.logger.info("Graph scaling completed.")
 
@@ -722,18 +793,67 @@ class Converter:
         self.logger.debug(f"Committed batch of {len(write_buffer)} items")
         write_buffer.clear()
 
+    def _replay_existing_unscaled_graphs(self) -> None:
+        if self.existing_graph_count <= 0:
+            return
+        self.logger.info(
+            f"Replaying {self.existing_graph_count} existing unscaled graph(s) into scalers..."
+        )
+        with self.db.begin(write=False) as txn:
+            for key, value in txn.cursor():
+                key_str = key.decode("ascii")
+                if key in _CONVERTER_META_KEYS or key_str in self.skip_keys:
+                    continue
+                raw = pickle.loads(value)
+                ser = raw["molecule_graph"] if isinstance(raw, dict) else raw
+                g = load_graph_from_serialized(ser)
+                self.feature_scaler_iterative.update([g])
+                self.label_scaler_iterative.update([g])
+
     def _prepare_restart_state(self, keys_to_iterate: list) -> Tuple[list, bool]:
         """Validate restart state, replay existing unscaled graphs into scalers, and return pending keys."""
         if not self.restart:
             return keys_to_iterate, False
 
+        attempted = self.existing_keys | self.existing_skipped_keys
         pending = [
             k for k in keys_to_iterate
-            if (k.decode("ascii") if isinstance(k, bytes) else str(k)) not in self.existing_keys
+            if (k.decode("ascii") if isinstance(k, bytes) else str(k)) not in attempted
         ]
         if not pending:
+            # If a prior run crashed before finalize() wrote schema metadata, run Phase 1 + finalize()
+            if self.existing_graph_count > 0 and not self.has_schema_meta:
+                self.logger.info(
+                    "Restart mode: recovering missing schema metadata for pre-finalize checkpoint..."
+                )
+                if not self.scaled:
+                    self._replay_existing_unscaled_graphs()
+                return [], False
+
+            # If existing LMDB is unscaled, replay and finalize scalers so subsequent scale_graph_lmdb() works
+            if not self.scaled and self.existing_graph_count > 0:
+                self._replay_existing_unscaled_graphs()
+                lmdb_path = self.config_dict["lmdb_path"]
+                shard_suffix = f"_shard_{self.shard_index}" if self.total_shards > 1 else ""
+                if self.save_unfinalized_scaler:
+                    self.feature_scaler_iterative.save_scaler(
+                        f"{lmdb_path}/feature_scaler_unfinalized{shard_suffix}.pt"
+                    )
+                    self.label_scaler_iterative.save_scaler(
+                        f"{lmdb_path}/label_scaler_unfinalized{shard_suffix}.pt"
+                    )
+                self.feature_scaler_iterative.finalize()
+                self.label_scaler_iterative.finalize()
+                if self.save_scaler:
+                    self.feature_scaler_iterative.save_scaler(
+                        f"{lmdb_path}/feature_scaler_iterative{shard_suffix}.pt"
+                    )
+                    self.label_scaler_iterative.save_scaler(
+                        f"{lmdb_path}/label_scaler_iterative{shard_suffix}.pt"
+                    )
+
             self.logger.info(
-                f"Restart mode: all {len(keys_to_iterate)} keys already processed. Nothing to do."
+                f"Restart mode: all {len(keys_to_iterate)} keys already handled. Nothing to do."
             )
             self.db.close()
             if self.total_shards > 1:
@@ -752,34 +872,23 @@ class Converter:
                 "until all keys are built, or rebuild with restart=False."
             )
 
-        if self.existing_graph_count > 0:
-            self.logger.info(
-                f"Replaying {self.existing_graph_count} existing unscaled graph(s) into scalers..."
+        if self.total_shards > 1:
+            done_path = os.path.join(
+                self.config_dict["lmdb_path"], f"shard_{self.shard_index}.done"
             )
-            with self.db.begin(write=False) as txn:
-                for key, value in txn.cursor():
-                    key_str = key.decode("ascii")
-                    if key in _CONVERTER_META_KEYS or key_str in self.skip_keys:
-                        continue
-                    raw = pickle.loads(value)
-                    ser = raw["molecule_graph"] if isinstance(raw, dict) else raw
-                    g = load_graph_from_serialized(ser)
-                    self.feature_scaler_iterative.update([g])
-                    self.label_scaler_iterative.update([g])
+            if os.path.exists(done_path):
+                os.remove(done_path)
 
+        self._replay_existing_unscaled_graphs()
         return pending, False
 
     def _auto_merge_shards(self):
         """
-        Automatically merge all shards after this shard completes processing.
+        Automatically merge all shards once every shard has written its ``shard_{i}.done`` sentinel.
 
-        Verifies every shard has written its ``shard_{i}.done`` sentinel before
-        merging so concurrent SLURM array jobs never merge half-written LMDBs.
+        Uses an atomic ``O_CREAT | O_EXCL`` lockfile in ``parent_dir`` so whichever
+        shard finishes last performs the merge exactly once.
         """
-        self.logger.info("=" * 60)
-        self.logger.info("AUTO-MERGE: Starting automatic shard merging...")
-        self.logger.info("=" * 60)
-
         base_lmdb_path = os.path.normpath(self.config_dict["lmdb_path"])
         parent_dir = os.path.dirname(base_lmdb_path)
 
@@ -788,21 +897,30 @@ class Converter:
         for i in range(self.total_shards):
             shard_dir = os.path.join(parent_dir, f"shard_{i}")
             done_file = os.path.join(shard_dir, f"shard_{i}.done")
-            if os.path.exists(shard_dir):
-                if os.path.exists(done_file):
-                    shard_dirs.append(shard_dir)
-                else:
-                    incomplete_shards.append(i)
+            if os.path.exists(shard_dir) and os.path.exists(done_file):
+                shard_dirs.append(shard_dir)
             else:
-                self.logger.warning(f"Shard directory not found: {shard_dir}")
+                incomplete_shards.append(i)
 
         if incomplete_shards or len(shard_dirs) != self.total_shards:
-            self.logger.error(
-                f"Expected {self.total_shards} completed shards; found {len(shard_dirs)} ready "
-                f"and {len(incomplete_shards)} still in progress ({incomplete_shards}). "
-                "Skipping auto-merge to prevent merging partial shards. Run merge_shards() after all shards finish."
+            self.logger.info(
+                f"Auto-merge: {len(shard_dirs)}/{self.total_shards} shards ready "
+                f"(waiting on {incomplete_shards}); deferring merge to last finishing shard."
             )
             return
+
+        lock_path = os.path.join(parent_dir, ".auto_merge.lock")
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"shard_{self.shard_index}\n".encode("ascii"))
+            os.close(fd)
+        except FileExistsError:
+            self.logger.info("Auto-merge already claimed by a sibling shard; skipping.")
+            return
+
+        self.logger.info("=" * 60)
+        self.logger.info("AUTO-MERGE: Starting automatic shard merging...")
+        self.logger.info("=" * 60)
 
         merged_dir = os.path.join(parent_dir, "merged")
         self.logger.info(f"Merging {len(shard_dirs)} shards into: {merged_dir}")
@@ -819,6 +937,10 @@ class Converter:
             self.logger.info(f"AUTO-MERGE COMPLETE: {merged_path}")
             self.logger.info("=" * 60)
         except Exception as e:
+            try:
+                os.remove(lock_path)
+            except OSError:
+                pass
             self.logger.error(f"Auto-merge failed: {e}", exc_info=True)
             self.logger.error("You can manually merge with: Converter.merge_shards()")
 
@@ -884,7 +1006,11 @@ class Converter:
             with open(done_path, "w") as fh:
                 fh.write("done\n")
 
-        existing_keys = getattr(self, "existing_keys", set()) if self.restart else set()
+        existing_keys = (
+            (getattr(self, "existing_keys", set()) | getattr(self, "existing_skipped_keys", set()))
+            if self.restart
+            else set()
+        )
         failed_keys = set()
         for fail_list in self.fail_log_dict.values():
             failed_keys.update(fail_list)
@@ -900,6 +1026,12 @@ class Converter:
             unaccounted.append(k_str)
         if unaccounted:
             self.fail_log_dict.setdefault("unaccounted", []).extend(unaccounted)
+            failed_keys.update(unaccounted)
+
+        all_skipped = set(getattr(self, "existing_skipped_keys", set())) | failed_keys
+        if all_skipped:
+            with open(self._skipped_sidecar, "w") as sfh:
+                json.dump({"skipped_keys": sorted(all_skipped)}, sfh, indent=2)
 
         print("error dict stats:")
         for key in self.fail_log_dict.keys():
@@ -910,7 +1042,7 @@ class Converter:
         print(f"Total number of keys in LMDB: {len(keys_to_iterate)}")
 
         eligible = len(keys_to_iterate) - skipped
-        if eligible > 0 and processed_count == 0:
+        if len(keys_to_iterate) > 0 and total_graph_count == 0:
             failed = sum(len(v) for v in self.fail_log_dict.values())
             raise RuntimeError(
                 f"Converter built 0 graphs but {eligible} keys were eligible "
@@ -950,13 +1082,14 @@ class Converter:
         by exact molecule key rather than positional index, while still
         accepting integer indices in folder mode for backwards compatibility.
         """
-        if not self.single_lmdb_in:
-            lmdb_info = self.lmdb_dict[key_lmdb]
+        lmdb_info = self.lmdb_dict[key_lmdb]
+        if "key_to_env" in lmdb_info:
             if isinstance(idx, int):
                 db_idx = bisect.bisect_right(lmdb_info["keylen_cumulative"], idx)
                 idx_in_db = idx if db_idx == 0 else idx - lmdb_info["keylen_cumulative"][db_idx - 1]
                 key_in_db = lmdb_info["keys_raw"][db_idx][idx_in_db]
-                datapoint_pickled = lmdb_info["envs"][db_idx]["env"].begin().get(key_in_db)
+                with lmdb_info["envs"][db_idx]["env"].begin(write=False) as txn:
+                    datapoint_pickled = txn.get(key_in_db)
                 if datapoint_pickled is None:
                     self.logger.warning(f"Key {key_in_db} not found in LMDB {key_lmdb} at index {idx}.")
                     return None
@@ -967,14 +1100,16 @@ class Converter:
             if target_env is None:
                 self.logger.warning(f"Key {key_bytes} not found in LMDB folder {key_lmdb}.")
                 return None
-            datapoint_pickled = target_env.begin().get(key_bytes)
+            with target_env.begin(write=False) as txn:
+                datapoint_pickled = txn.get(key_bytes)
             if datapoint_pickled is None:
                 self.logger.warning(f"Key {key_bytes} not found in LMDB {key_lmdb}.")
                 return None
             return pickle.loads(datapoint_pickled)
         else:
             key_bytes = idx if isinstance(idx, bytes) else str(idx).encode("ascii")
-            datapoint_pickled = self.lmdb_dict[key_lmdb]["env"].begin().get(key_bytes)
+            with lmdb_info["env"].begin(write=False) as txn:
+                datapoint_pickled = txn.get(key_bytes)
             if datapoint_pickled is None:
                 self.logger.warning(f"Key {idx} not found in LMDB {key_lmdb}.")
                 return None
@@ -1095,19 +1230,20 @@ class Converter:
                                     shard_meta[mk] = v
 
                             if shard_meta:
-                                if not first_shard_meta:
-                                    first_shard_meta = shard_meta
+                                for sk in _schema_check_keys:
+                                    if sk in first_shard_meta and sk in shard_meta:
+                                        v_ref = pickle.loads(first_shard_meta[sk])
+                                        v_cur = pickle.loads(shard_meta[sk])
+                                        if v_ref != v_cur:
+                                            raise ValueError(
+                                                f"Schema mismatch on '{sk.decode('ascii')}' between "
+                                                f"'{first_shard_path}' ({v_ref}) and '{lmdb_path}' ({v_cur})"
+                                            )
+                                for mk, mv in shard_meta.items():
+                                    if mk not in first_shard_meta:
+                                        first_shard_meta[mk] = mv
+                                if first_shard_path is None:
                                     first_shard_path = lmdb_path
-                                else:
-                                    for sk in _schema_check_keys:
-                                        if sk in first_shard_meta and sk in shard_meta:
-                                            v_ref = pickle.loads(first_shard_meta[sk])
-                                            v_cur = pickle.loads(shard_meta[sk])
-                                            if v_ref != v_cur:
-                                                raise ValueError(
-                                                    f"Schema mismatch on '{sk.decode('ascii')}' between "
-                                                    f"'{first_shard_path}' ({v_ref}) and '{lmdb_path}' ({v_cur})"
-                                                )
 
                             cursor = src_txn.cursor()
                             for key, value in cursor:
@@ -1181,39 +1317,14 @@ class Converter:
         if merged_label_scaler is not None:
             _validate_and_log_scaler(merged_label_scaler, "label", logger)
 
-        # Apply scalers to merged LMDB
+        # Apply scalers atomically to merged LMDB
         if not skip_scaling and merged_feature_scaler and merged_label_scaler:
+            from qtaim_gen.source.utils.scaling import apply_scalers_to_lmdb_inplace
+
             logger.info("Applying merged scalers to LMDB...")
-            env = lmdb.open(output_path, subdir=False, map_size=map_size)
-            count = 0
-            metadata_keys = set(_CONVERTER_META_KEYS)
-            with env.begin(write=True) as txn:
-                cursor = txn.cursor()
-                for key, value in cursor:
-                    # Skip metadata keys
-                    if key in metadata_keys:
-                        continue
-
-                    try:
-                        # Deserialize: pickle.loads may return dict or raw bytes depending on format
-                        raw = pickle.loads(value)
-                        if isinstance(raw, dict):
-                            graph = load_graph_from_serialized(raw["molecule_graph"])
-                        else:
-                            graph = load_graph_from_serialized(raw)
-
-                        # Apply scalers - feature scaler expects a list
-                        graph = merged_feature_scaler([graph])
-                        graph = merged_label_scaler(graph)
-
-                        # Serialize and write back
-                        serialized_bytes = serialize_graph(graph[0], ret=True)
-                        txn.put(key, pickle.dumps({"molecule_graph": serialized_bytes}, protocol=-1))
-                        count += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to scale graph {key}: {e}")
-                txn.put(b"scaled", pickle.dumps(True, protocol=-1))
-            env.close()
+            count = apply_scalers_to_lmdb_inplace(
+                output_path, merged_feature_scaler, merged_label_scaler, set()
+            )
             logger.info(f"Applied scalers to {count} graphs")
 
         # Merge configs
@@ -1265,7 +1376,7 @@ class BaseConverter(Converter):
         else:
             key_str = str(key)
 
-        if self.restart and key_str in self.existing_keys:
+        if self.restart and key_str in (self.existing_keys | self.existing_skipped_keys):
             return (key_str, None, failures)
 
         try:
@@ -1444,7 +1555,7 @@ class BaseConverter(Converter):
         )
 
         # Auto-merge shards if this is the last shard
-        if self.auto_merge and self.shard_index == self.total_shards - 1:
+        if self.auto_merge and self.total_shards > 1:
             self._auto_merge_shards()
 
         if return_info:
@@ -1484,7 +1595,7 @@ class QTAIMConverter(Converter):
         else:
             key_str = str(key)
 
-        if self.restart and key_str in self.existing_keys:
+        if self.restart and key_str in (self.existing_keys | self.existing_skipped_keys):
             return (key_str, None, failures)
 
         try:
@@ -1700,7 +1811,7 @@ class QTAIMConverter(Converter):
         )
 
         # Auto-merge shards if this is the last shard
-        if self.auto_merge and self.shard_index == self.total_shards - 1:
+        if self.auto_merge and self.total_shards > 1:
             self._auto_merge_shards()
 
         if return_info:
@@ -1808,7 +1919,7 @@ class GeneralConverter(Converter):
 
         missing_sources = [m for m in self.data_inputs if m not in self._data_input_to_lmdb_key]
         if missing_sources:
-            self.db.close()
+            self.close()
             raise ValueError(
                 f"data_inputs requests {missing_sources} but no matching LMDB location was configured "
                 f"in lmdb_locations ({list(available_lmdbs)})"
@@ -1830,16 +1941,25 @@ class GeneralConverter(Converter):
     def _fill_closed_shell_spin_zeros(
         self, atom_feats: Dict[int, Dict[str, Any]], global_feats: Dict[str, Any]
     ) -> None:
-        """Populate 0.0 for open-shell-only spin keys on closed-shell singlets (spin == 1)."""
-        if self.fill_missing_schemes or global_feats.get("spin") != 1:
-            return
-        for fk in self.keys_data.get("atom", ()):
-            if self._is_closed_shell_spin_feature(fk):
-                for af in atom_feats.values():
-                    af.setdefault(fk, 0.0)
-        for fk in self.keys_data.get("global", ()):
-            if self._is_closed_shell_spin_feature(fk):
-                global_feats.setdefault(fk, 0.0)
+        """Backfill sentinel_value for skipped charge schemes' spin keys first, then
+        populate 0.0 for remaining open-shell-only spin keys on singlets (spin == 1).
+        """
+        if self.fill_missing_schemes and self.charge_filter:
+            atom_keys_set = set(self.keys_data.get("atom", ()))
+            for scheme in self.charge_filter:
+                spin_key = f"spin_{scheme}"
+                if spin_key in atom_keys_set and global_feats.get(f"missing_charge_{scheme}") == 1.0:
+                    for af in atom_feats.values():
+                        af.setdefault(spin_key, self.sentinel_value)
+
+        if global_feats.get("spin") == 1:
+            for fk in self.keys_data.get("atom", ()):
+                if self._is_closed_shell_spin_feature(fk):
+                    for af in atom_feats.values():
+                        af.setdefault(fk, 0.0)
+            for fk in self.keys_data.get("global", ()):
+                if self._is_closed_shell_spin_feature(fk):
+                    global_feats.setdefault(fk, 0.0)
 
     def _build_graph_for_key(
         self,
@@ -1862,7 +1982,7 @@ class GeneralConverter(Converter):
             key_str = str(key)
 
         # Check restart
-        if not ignore_restart and self.restart and key_str in self.existing_keys:
+        if not ignore_restart and self.restart and key_str in (self.existing_keys | self.existing_skipped_keys):
             return (key_str, None, failures)
 
         try:
@@ -2042,11 +2162,11 @@ class GeneralConverter(Converter):
         else:
             selected_bond_definitions = bond_list
 
-        # Ensure all selected bonds have features (fill missing with 0.0)
-        if bond_feats and selected_bond_definitions:
-            bond_keys_expected = set()
-            for bf in bond_feats.values():
-                bond_keys_expected.update(bf.keys())
+        # Ensure all selected bonds have expected features (fill missing with 0.0)
+        bond_keys_expected = set(self.keys_data.get("bond", ()))
+        for bf in bond_feats.values():
+            bond_keys_expected.update(bf.keys())
+        if bond_keys_expected and selected_bond_definitions:
             for bond_def in selected_bond_definitions:
                 bond_tuple = tuple(sorted(bond_def)) if not isinstance(bond_def, tuple) else bond_def
                 if bond_tuple not in bond_feats:
@@ -2225,20 +2345,24 @@ class GeneralConverter(Converter):
                 if "orca" in self.data_inputs:
                     dict_orca_raw = self.__getitem__(self._data_input_to_lmdb_key["orca"], key)
                     if dict_orca_raw is not None:
-                        orca_atom_feats, orca_bond_feats, global_orca_feats = parse_orca_data(
-                            dict_orca_raw, global_feats["n_atoms"], self.orca_filter,
-                            min_parser_version=self.orca_min_parser_version,
-                        )
-                        for feat_key in orca_atom_feats.get(0, {}).keys():
-                            if feat_key not in self.keys_data["atom"]:
-                                self.keys_data["atom"].append(feat_key)
-                        sample_orca_bond = next(iter(orca_bond_feats.values()), {})
-                        for feat_key in sample_orca_bond.keys():
-                            if feat_key not in self.keys_data["bond"]:
-                                self.keys_data["bond"].append(feat_key)
-                        for feat_key in global_orca_feats.keys():
-                            if feat_key not in self.keys_data["global"]:
-                                self.keys_data["global"].append(feat_key)
+                        try:
+                            orca_atom_feats, orca_bond_feats, global_orca_feats = parse_orca_data(
+                                dict_orca_raw, global_feats["n_atoms"], self.orca_filter,
+                                min_parser_version=self.orca_min_parser_version,
+                            )
+                            for feat_key in orca_atom_feats.get(0, {}).keys():
+                                if feat_key not in self.keys_data["atom"]:
+                                    self.keys_data["atom"].append(feat_key)
+                            sample_orca_bond = next(iter(orca_bond_feats.values()), {})
+                            for feat_key in sample_orca_bond.keys():
+                                if feat_key not in self.keys_data["bond"]:
+                                    self.keys_data["bond"].append(feat_key)
+                            for feat_key in global_orca_feats.keys():
+                                if feat_key not in self.keys_data["global"]:
+                                    self.keys_data["global"].append(feat_key)
+                        except StaleOrcaParseError:
+                            if self.missing_data_strategy == "skip":
+                                continue
                     elif self.missing_data_strategy == "skip":
                         continue
 
@@ -2276,6 +2400,38 @@ class GeneralConverter(Converter):
                 if (not needs_bond_discovery or saw_bonded) and (not needs_spin_discovery or saw_open_shell):
                     break
                 if len(valid_probe_keys) >= 64 or probe_idx >= 256:
+                    if needs_spin_discovery and not saw_open_shell:
+                        # Scan remaining structures cheaply for an open-shell record before giving up
+                        for rem_key in all_source_keys[probe_idx + 1 :]:
+                            rem_struct = self.__getitem__(self._data_input_to_lmdb_key["geom"], rem_key)
+                            if rem_struct is not None and rem_struct.get("spin", 1) != 1:
+                                if "charge" in self.data_inputs:
+                                    rc = self.__getitem__(self._data_input_to_lmdb_key["charge"], rem_key)
+                                    if rc is not None:
+                                        ac, gd = parse_charge_data(
+                                            rc, len(rem_struct["molecule_graph"]), self.charge_filter,
+                                            fill_missing=self._scheme_fill, include_dipoles=self.charge_dipole_global,
+                                        )
+                                        for fk in ac.get(0, {}).keys():
+                                            if fk not in self.keys_data["atom"]:
+                                                self.keys_data["atom"].append(fk)
+                                        for fk in gd.keys():
+                                            if fk not in self.keys_data["global"]:
+                                                self.keys_data["global"].append(fk)
+                                if "fuzzy" in self.data_inputs:
+                                    rf = self.__getitem__(self._data_input_to_lmdb_key["fuzzy"], rem_key)
+                                    if rf is not None:
+                                        afz, gfz = parse_fuzzy_data(
+                                            rf, len(rem_struct["molecule_graph"]), self.fuzzy_filter,
+                                            fill_missing=self._scheme_fill,
+                                        )
+                                        for fk in afz.get(0, {}).keys():
+                                            if fk not in self.keys_data["atom"]:
+                                                self.keys_data["atom"].append(fk)
+                                        for fk in gfz.keys():
+                                            if fk not in self.keys_data["global"]:
+                                                self.keys_data["global"].append(fk)
+                                break
                     break
             except Exception as e:
                 self.logger.debug(f"Key {key_str}: schema probe skipped ({e})")
@@ -2383,7 +2539,7 @@ class GeneralConverter(Converter):
         )
 
         # Auto-merge shards if this is the last shard
-        if self.auto_merge and self.shard_index == self.total_shards - 1:
+        if self.auto_merge and self.total_shards > 1:
             self._auto_merge_shards()
 
         if return_info:

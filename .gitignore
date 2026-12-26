@@ -24,7 +24,8 @@
 *-lock
 *.log
 *.out
-*output*
+*.output
+/output/
 *.mfwn
 *.mwfn
 *.png
@@ -115,6 +116,11 @@ runs/
 !tests/test_files/**/*.out
 !tests/test_files/**/*.gbw
 !tests/test_files/**/*.mfwn
+!tests/test_files/**/*.wfx
+!tests/test_files/**/*.xyz
+!tests/test_files/**/*.pkl
+!tests/test_files/**/*.cri
+tests/test_files/reaction/libe_qtaim_test.pkl
 data/profiling_study/runs/
 data/profiling_study/logs/
 

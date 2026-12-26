@@ -10,7 +10,7 @@ import lmdb
 
 
 def main():
-    from qtaim_gen.source.core.converter import GeneralConverter
+    from qtaim_gen.source.core.converter import GeneralConverter, _CONVERTER_META_KEYS
     from qtaim_embed.data.lmdb import load_graph_from_serialized
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,12 +49,14 @@ def main():
         with env.begin() as txn:
             cursor = txn.cursor()
             all_keys = [k for k, _ in cursor]
-            graph_keys = [k for k in all_keys if k not in [b"scaled", b"length", b"scaler_finalized"]]
+            graph_keys = [k for k in all_keys if k not in _CONVERTER_META_KEYS]
             print(f"\nGraphs created: {len(graph_keys)}/{len(all_keys)}")
 
             if graph_keys:
-                value = txn.get(graph_keys[0])
-                graph = load_graph_from_serialized(pickle.loads(value))
+                raw = pickle.loads(txn.get(graph_keys[0]))
+                graph = load_graph_from_serialized(
+                    raw["molecule_graph"] if isinstance(raw, dict) else raw
+                )
                 print(f"Sample graph: {graph_keys[0].decode('ascii')}")
                 print(f"  Node types: {graph.node_types}, Edge types: {graph.edge_types}")
         env.close()

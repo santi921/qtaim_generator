@@ -100,6 +100,11 @@ def scale_split_lmdbs(converter, split_paths: dict[str, str]) -> None:
         | set(converter.config_dict.get("filter_list", ["length", "scaled"]))
     )
 
+    if "train" not in split_paths:
+        raise RuntimeError(
+            "Cannot fit scalers: 'train' split is empty after partitioning."
+        )
+
     # Fit on train only
     feature_scaler, label_scaler = fit_scalers_on_lmdbs(
         [split_paths["train"]], skip_keys

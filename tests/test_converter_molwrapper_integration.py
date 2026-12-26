@@ -12,9 +12,9 @@ from pathlib import Path
 
 import lmdb
 import pytest
-import torch
 
 try:
+    import torch
     from qtaim_gen.source.core.converter import (
         BaseConverter,
         QTAIMConverter,
@@ -26,6 +26,7 @@ try:
     QTAIM_EMBED_AVAILABLE = True
 except ImportError:
     QTAIM_EMBED_AVAILABLE = False
+    torch = None
     BaseConverter = None
     QTAIMConverter = None
     GeneralConverter = None
@@ -86,7 +87,7 @@ def _qtaim_converter_config(tmp_path, fixture_paths, lmdb_name="test_graphs.lmdb
             "geom_lmdb": str(merged / "merged_geom.lmdb"),
             "qtaim_lmdb": str(merged / "merged_qtaim.lmdb"),
         },
-        "n_workers": 1,
+        "n_workers": 4,
         "batch_size": 100,
         "skip_scaling": True,
     }
@@ -118,7 +119,7 @@ def _general_converter_config(tmp_path, fixture_paths, lmdb_name="test_graphs.lm
         "bond_filter": ["ibsi", "fuzzy"],
         "bond_list_definition": "ibsi",
         "bonding_scheme": "bonding",
-        "n_workers": 1,
+        "n_workers": 4,
         "batch_size": 100,
         "skip_scaling": True,
     }

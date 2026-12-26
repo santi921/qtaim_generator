@@ -20,8 +20,10 @@ Two steps:
 build_feature_scaler() writes the matching feature scaler (atom/bond untouched).
 """
 
+from glob import glob
 import os
 import pickle
+from typing import Sequence, Union
 
 import lmdb
 import numpy as np
@@ -36,9 +38,18 @@ from qtaim_gen.source.utils.scaling import LMDB_MAP_SIZE, _is_metadata
 BASE_GLOBAL = ["num atoms", "num bonds", "molecule weight"]
 
 
-def new_global_names(allowed_charges, allowed_spins):
-    """Global feature names exactly as qtaim_embed's GlobalFeaturizerGraph emits them."""
-    return BASE_GLOBAL + ["charge one hot"] * len(allowed_charges) + ["spin one hot"] * len(allowed_spins)
+def _is_charge_dipole_col(col_name: str) -> bool:
+    return col_name.startswith("charge_") and col_name.endswith("_dipole_mag")
+
+
+def new_global_names(allowed_charges, allowed_spins, extra_kept=()):
+    """Global feature names in exact GlobalFeaturizerGraph order: base + one-hots + selected_keys."""
+    return (
+        BASE_GLOBAL
+        + ["charge one hot"] * len(allowed_charges)
+        + ["spin one hot"] * len(allowed_spins)
+        + list(extra_kept)
+    )
 
 
 def charge_spin(lookup: StructureLookup, mol_name: str):
@@ -60,45 +71,114 @@ def onehot(charge, spin, allowed_charges, allowed_spins, mol_name=""):
 
 def _iter_graphs(path, desc):
     env = _open_readonly(path)
-    with env.begin(write=False) as txn:
-        total = txn.stat()["entries"]
-        for k, v in tqdm(txn.cursor(), total=total, desc=desc, unit="graph"):
-            yield k, v
-    env.close()
+    try:
+        with env.begin(write=False) as txn:
+            total = txn.stat()["entries"]
+            for k, v in tqdm(txn.cursor(), total=total, desc=desc, unit="graph"):
+                yield k, v
+    finally:
+        env.close()
+
+
+def _resolve_train_paths(train_lmdb: Union[str, os.PathLike, Sequence[str]]) -> list[str]:
+    if isinstance(train_lmdb, (str, os.PathLike)):
+        p = str(train_lmdb)
+        if os.path.isdir(p):
+            shards = sorted(glob(os.path.join(p, "*.lmdb")))
+            if not shards:
+                raise FileNotFoundError(f"No .lmdb files found in train directory: {p}")
+            return shards
+        return [p]
+    out: list[str] = []
+    for item in train_lmdb:
+        out.extend(_resolve_train_paths(item))
+    return out
+
+
+def _read_global_feature_names(lmdb_path: str) -> list[str]:
+    src = _open_readonly(lmdb_path)
+    try:
+        with src.begin(write=False) as t:
+            raw_fn = t.get(b"feature_names")
+            if raw_fn is None:
+                raise RuntimeError(f"{lmdb_path}: missing b'feature_names' metadata")
+            meta_names = pickle.loads(raw_fn)
+    finally:
+        src.close()
+    return list(meta_names["global"])
+
+
+def _compute_keep_indices(old: list[str], lmdb_path: str) -> tuple[list[int], list[str]]:
+    if old[:3] != BASE_GLOBAL:
+        raise RuntimeError(f"{lmdb_path}: global names start {old[:3]}, expected {BASE_GLOBAL}")
+    keep_idx = [0, 1, 2]
+    extra_kept: list[str] = []
+    for idx in range(3, len(old)):
+        col = old[idx]
+        if _is_charge_dipole_col(col):
+            continue
+        if col in ("charge one hot", "spin one hot"):
+            raise RuntimeError(
+                f"{lmdb_path}: unexpected pre-existing '{col}' column in {old}"
+            )
+        keep_idx.append(idx)
+        extra_kept.append(col)
+    return keep_idx, extra_kept
 
 
 def fit_onehot_stats(train_lmdb, lookup, allowed_charges, allowed_spins):
-    """Count charge/spin over the train graphs; return n, counts, one-hot mean and std."""
+    """Count charge/spin over one or more train graph LMDBs; return n, counts, one-hot mean and std."""
+    train_paths = _resolve_train_paths(train_lmdb)
+    if not train_paths:
+        raise ValueError("train_lmdb must provide at least one LMDB path")
+    old_global = _read_global_feature_names(train_paths[0])
+    keep_idx, extra_kept = _compute_keep_indices(old_global, train_paths[0])
+
     counts = np.zeros(len(allowed_charges) + len(allowed_spins))
     n = 0
-    for k, v in _iter_graphs(train_lmdb, "fit " + os.path.basename(train_lmdb)):
-        if _is_metadata(k, set()):
-            continue
-        obj = pickle.loads(v)
-        g = load_graph_from_serialized(obj["molecule_graph"] if isinstance(obj, dict) else obj)
-        q, s = charge_spin(lookup, g.mol_name)
-        counts += onehot(q, s, allowed_charges, allowed_spins, g.mol_name)
-        n += 1
+    for path in train_paths:
+        for k, v in _iter_graphs(path, "fit " + os.path.basename(path)):
+            if _is_metadata(k, set()):
+                continue
+            obj = pickle.loads(v)
+            g = load_graph_from_serialized(obj["molecule_graph"] if isinstance(obj, dict) else obj)
+            q, s = charge_spin(lookup, g.mol_name)
+            counts += onehot(q, s, allowed_charges, allowed_spins, g.mol_name)
+            n += 1
+    if n == 0:
+        raise RuntimeError(f"Cannot fit one-hot stats: 0 graphs found in {train_paths}")
     mean = counts / n
     std = guard_std(torch.tensor(np.sqrt(np.clip(mean - mean ** 2, 0.0, None)), dtype=torch.float64),
                     torch.tensor(mean, dtype=torch.float64)).numpy()
-    return {"n_graphs": n, "counts": counts.tolist(), "mean": mean.tolist(), "std": std.tolist(),
-            "allowed_charges": list(allowed_charges), "allowed_spins": list(allowed_spins)}
+    return {
+        "n_graphs": n,
+        "counts": counts.tolist(),
+        "mean": mean.tolist(),
+        "std": std.tolist(),
+        "allowed_charges": list(allowed_charges),
+        "allowed_spins": list(allowed_spins),
+        "keep_idx": keep_idx,
+        "extra_kept": extra_kept,
+    }
 
 
 def build_feature_scaler(old_path, out_path, stats):
-    """Old feature scaler with global = old base columns + the one-hot statistics."""
+    """Old feature scaler with global = base[:3] + one-hot stats + non-dipole extra globals."""
     d = torch.load(old_path, weights_only=False)
     n_old = int(d["dict_node_sizes"]["global"])
     if n_old != stats["n_graphs"]:
         raise RuntimeError(f"old scaler saw {n_old} global nodes, one-hot stats saw {stats['n_graphs']} train graphs")
+    extra_idx = stats.get("keep_idx", [0, 1, 2])[3:]
     m = torch.tensor(stats["mean"], dtype=torch.float64)
-    d["mean"]["global"] = torch.cat([d["mean"]["global"][:3].to(torch.float64), m])
-    d["std"]["global"] = torch.cat([d["std"]["global"][:3].to(torch.float64),
-                                    torch.tensor(stats["std"], dtype=torch.float64)])
+    s = torch.tensor(stats["std"], dtype=torch.float64)
+    c = torch.tensor(stats["counts"], dtype=torch.float64)
+    old_mean = d["mean"]["global"].to(torch.float64)
+    old_std = d["std"]["global"].to(torch.float64)
+    d["mean"]["global"] = torch.cat([old_mean[:3], m, old_mean[extra_idx]])
+    d["std"]["global"] = torch.cat([old_std[:3], s, old_std[extra_idx]])
     if d.get("sum_x2") and "global" in d["sum_x2"]:
-        d["sum_x2"]["global"] = torch.cat([d["sum_x2"]["global"][:3].to(torch.float64),
-                                           torch.tensor(stats["counts"], dtype=torch.float64)])
+        old_sx2 = d["sum_x2"]["global"].to(torch.float64)
+        d["sum_x2"]["global"] = torch.cat([old_sx2[:3], c, old_sx2[extra_idx]])
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     torch.save(d, out_path)
     return d
@@ -107,19 +187,30 @@ def build_feature_scaler(old_path, out_path, stats):
 def patch_lmdb(graph_lmdb, lookup, stats, batch_size=2000, dry_run=False):
     """Rewrite each graph's global feat and the LMDB metadata in place. Returns counts."""
     ac, asp = stats["allowed_charges"], stats["allowed_spins"]
-    names_new = new_global_names(ac, asp)
     mean = np.asarray(stats["mean"])
     std = np.asarray(stats["std"])
 
     src = _open_readonly(graph_lmdb)
-    with src.begin(write=False) as t:
-        meta_names = pickle.loads(t.get(b"feature_names"))
-    src.close()
+    try:
+        with src.begin(write=False) as t:
+            raw_fn = t.get(b"feature_names")
+            if raw_fn is None:
+                raise RuntimeError(f"{graph_lmdb}: missing b'feature_names' metadata")
+            meta_names = pickle.loads(raw_fn)
+    finally:
+        src.close()
+
     old = list(meta_names["global"])
+    expected_extra = stats.get("extra_kept", [])
+    names_new = new_global_names(ac, asp, extra_kept=expected_extra)
     if old == names_new:
         return {"patched": 0, "already_patched": True}
-    if old[:3] != BASE_GLOBAL:
-        raise RuntimeError(f"{graph_lmdb}: global names start {old[:3]}, expected {BASE_GLOBAL}")
+    keep_idx, extra_kept = _compute_keep_indices(old, graph_lmdb)
+    if "extra_kept" in stats and extra_kept != expected_extra:
+        raise RuntimeError(
+            f"{graph_lmdb}: kept non-dipole globals {extra_kept} do not match train stats {expected_extra}"
+        )
+    names_new = new_global_names(ac, asp, extra_kept=extra_kept)
     meta_names = {**meta_names, "global": names_new}
     meta_new = {
         b"feature_names": meta_names,
@@ -154,8 +245,9 @@ def patch_lmdb(graph_lmdb, lookup, stats, batch_size=2000, dry_run=False):
             if feat.shape[1] != len(old):
                 raise RuntimeError(f"{g.mol_name!r}: global width {feat.shape[1]} != metadata {len(old)}")
             q, s = charge_spin(lookup, g.mol_name)
-            oh = (onehot(q, s, ac, asp, g.mol_name) - mean) / std
-            g["global"].feat = torch.cat([feat[:, :3], torch.tensor(oh, dtype=feat.dtype).unsqueeze(0)], dim=1)
+            oh = torch.tensor((onehot(q, s, ac, asp, g.mol_name) - mean) / std, dtype=feat.dtype).unsqueeze(0)
+            extra_idx = keep_idx[3:]
+            g["global"].feat = torch.cat([feat[:, :3], oh, feat[:, extra_idx]], dim=1)
             b = serialize_graph(g, ret=True)
             buf.append((k, pickle.dumps({"molecule_graph": b} if is_dict else b, protocol=-1)))
             patched += 1

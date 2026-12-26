@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -16,12 +16,14 @@ authors = [ { name = "Santiago Vargas" } ]
 dependencies = [
     "numpy>=2.0",
     "scipy",
+    "numba>=0.60",
+    "threadpoolctl>=3",
     "lmdb>=1.4.0,<2",
     "pymatgen<2026.5",
     "pandas",
     "pyarrow",
     "tqdm",
-    "bson",
+    "pymongo",
 ]
 # optional dependencies for parsl 
 [project.optional-dependencies]

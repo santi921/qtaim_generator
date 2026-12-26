@@ -9,11 +9,14 @@ scaler, graph by graph and in the LMDB metadata.
 
 import os
 import pickle
+import shutil
 from pathlib import Path
 
 import lmdb
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("qtaim_embed")
 
 from qtaim_gen.source.core.converter import GeneralConverter
 from qtaim_gen.source.scripts.helpers.add_pos_z_to_graphs import StructureLookup
@@ -105,11 +108,15 @@ def test_charge_dipole_global_false_drops_listed_dipoles(builds):
 
 
 def test_patch_matches_fresh_build(builds, tmp_path):
-    old, new, new_dir = builds
+    old_src, new, new_dir = builds
+    old = str(tmp_path / "graphs.lmdb")
+    shutil.copy2(old_src, old)
+    old_scaler = str(tmp_path / "old_feature_scaler.pt")
+    shutil.copy2(os.path.join(os.path.dirname(old_src), "feature_scaler_iterative.pt"), old_scaler)
+
     lookup = StructureLookup([str(GEOM)])
     try:
         stats = fit_onehot_stats(old, lookup, CHARGES, SPINS)
-        old_scaler = os.path.join(os.path.dirname(old), "feature_scaler_iterative.pt")
         d = build_feature_scaler(old_scaler, str(tmp_path / "feature_scaler_iterative.pt"), stats)
         counts = patch_lmdb(old, lookup, stats)
         again = patch_lmdb(old, lookup, stats)
@@ -132,3 +139,42 @@ def test_patch_matches_fresh_build(builds, tmp_path):
     ref = torch.load(new_dir / "feature_scaler_iterative.pt", weights_only=False)
     torch.testing.assert_close(d["mean"]["global"], ref["mean"]["global"].double(), atol=1e-9, rtol=0)
     torch.testing.assert_close(d["std"]["global"], ref["std"]["global"].double(), atol=1e-9, rtol=0)
+
+
+def test_patch_preserves_non_dipole_globals_and_accepts_multiple_train_shards(tmp_path):
+    old_dir = tmp_path / "with_missing_flag"
+    old_dir.mkdir()
+    old_path = _build_scaled(old_dir, fill_missing_schemes=True)
+
+    new_dir = tmp_path / "fresh_with_missing_flag"
+    new_dir.mkdir()
+    new_path = _build_scaled(
+        new_dir,
+        fill_missing_schemes=True,
+        charge_dipole_global=False,
+        allowed_charges=CHARGES,
+        allowed_spins=SPINS,
+    )
+
+    lookup = StructureLookup([str(GEOM)])
+    try:
+        stats = fit_onehot_stats([old_path], lookup, CHARGES, SPINS)
+        assert stats["extra_kept"] == [f"missing_charge_{s}" for s in SCHEMES]
+        d = build_feature_scaler(
+            str(old_dir / "feature_scaler_iterative.pt"),
+            str(tmp_path / "patched_scaler.pt"),
+            stats,
+        )
+        patch_lmdb(old_path, lookup, stats)
+    finally:
+        lookup.close()
+
+    patched, meta_p = _read(old_path)
+    fresh, meta_f = _read(new_path)
+    assert meta_p[b"feature_names"]["global"] == meta_f[b"feature_names"]["global"]
+    for name, g in fresh.items():
+        torch.testing.assert_close(
+            patched[name]["global"].feat.double(), g["global"].feat.double(), atol=1e-6, rtol=0
+        )
+    ref = torch.load(new_dir / "feature_scaler_iterative.pt", weights_only=False)
+    torch.testing.assert_close(d["mean"]["global"], ref["mean"]["global"].double(), atol=1e-9, rtol=0)

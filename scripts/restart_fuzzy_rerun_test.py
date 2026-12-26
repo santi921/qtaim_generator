@@ -52,7 +52,12 @@ def main(argv=None):
 
     src = os.path.abspath(args.src_dir)
     work = os.path.abspath(args.work_dir)
-    if work in (src, REPO_ROOT, os.path.abspath(os.sep), os.path.expanduser("~")):
+    home = os.path.abspath(os.path.expanduser("~"))
+    if (
+        work in (os.path.abspath(os.sep), home)
+        or os.path.commonpath([work, REPO_ROOT]) in (work, REPO_ROOT)
+        or os.path.commonpath([work, src]) in (work, src)
+    ):
         raise ValueError(f"Refusing destructive rmtree on unsafe work_dir: {work}")
 
     os.environ["Multiwfnpath"] = os.path.dirname(MW)

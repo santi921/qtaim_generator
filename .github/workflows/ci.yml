@@ -25,13 +25,14 @@ jobs:
           pip install --no-deps .
           pip install ruff
 
-      - name: Verify wheel package layout
+      - name: Verify installed wheel layout and package data
         run: |
+          cd /tmp
           python -c "
-          import os, qtaim_gen
-          from setuptools import find_packages
-          pkgs = find_packages(include=['qtaim_gen*'])
-          for expected in (
+          import importlib, os, qtaim_gen
+          pkg_file = os.path.abspath(qtaim_gen.__file__)
+          assert 'site-packages' in pkg_file, f'Imported from checkout instead of site-packages: {pkg_file}'
+          for mod in (
               'qtaim_gen',
               'qtaim_gen.source.core',
               'qtaim_gen.source.data',
@@ -40,9 +41,14 @@ jobs:
               'qtaim_gen.source.scripts.helpers',
               'qtaim_gen.source.analysis',
           ):
-              assert expected in pkgs, f'Missing package: {expected}'
-          ini_path = os.path.join(os.path.dirname(qtaim_gen.__file__), 'source', 'data', 'settings.ini')
-          assert os.path.isfile(ini_path), f'Missing package data: {ini_path}'
+              importlib.import_module(mod)
+          pkg_root = os.path.dirname(pkg_file)
+          for rel in (
+              os.path.join('source', 'data', 'settings.ini'),
+              os.path.join('source', 'data', 'chargemol_refs.npz'),
+          ):
+              target = os.path.join(pkg_root, rel)
+              assert os.path.isfile(target), f'Missing installed package data: {target}'
           "
 
       - name: Check critical syntax and undefined names

@@ -12,7 +12,11 @@ from pathlib import Path
 
 import lmdb
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_geometric")
+pytest.importorskip("qtaim_embed")
+
 from pymatgen.core import Molecule
 from pymatgen.core.graphs import MoleculeGraph
 from torch_geometric.data import HeteroData

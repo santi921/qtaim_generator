@@ -138,35 +138,46 @@ def partition_keys_by_composition(
 def build_formula_map_from_structure_lmdb(
     structure_lmdb_path: str,
 ) -> dict[str, str]:
-    """Read a structure LMDB and return {key: molecular_formula} mapping.
+    """Read a structure LMDB (single file or directory of shard LMDBs) and return {key: molecular_formula}."""
+    from glob import glob
 
-    Extracts formula from the pymatgen MoleculeGraph stored in each entry.
-    """
-    env = lmdb.open(
-        structure_lmdb_path,
-        subdir=False,
-        readonly=True,
-        lock=False,
-        readahead=True,
-        meminit=False,
-    )
+    if os.path.isdir(structure_lmdb_path):
+        lmdb_files = sorted(glob(os.path.join(structure_lmdb_path, "*geom*.lmdb")))
+        if not lmdb_files:
+            lmdb_files = sorted(glob(os.path.join(structure_lmdb_path, "*.lmdb")))
+        if not lmdb_files:
+            raise FileNotFoundError(
+                f"No structure LMDB files found in directory: {structure_lmdb_path}"
+            )
+    else:
+        lmdb_files = [structure_lmdb_path]
 
     formula_map = {}
-    with env.begin(write=False) as txn:
-        cursor = txn.cursor()
-        for key_bytes, value_bytes in cursor:
-            key_str = key_bytes.decode("ascii")
-            if key_str in METADATA_KEYS:
-                continue
-            try:
-                value = pickle.loads(value_bytes)
-                mol_graph = value["molecule_graph"]
-                formula = mol_graph.molecule.composition.formula.replace(" ", "")
-                formula_map[key_str] = formula
-            except Exception as e:
-                print(f"Warning: could not extract formula for key '{key_str}': {e}")
+    for path in lmdb_files:
+        env = lmdb.open(
+            path,
+            subdir=False,
+            readonly=True,
+            lock=False,
+            readahead=True,
+            meminit=False,
+        )
+        try:
+            with env.begin(write=False) as txn:
+                for key_bytes, value_bytes in txn.cursor():
+                    key_str = key_bytes.decode("ascii")
+                    if key_str in METADATA_KEYS:
+                        continue
+                    try:
+                        value = pickle.loads(value_bytes)
+                        mol_graph = value["molecule_graph"]
+                        formula = mol_graph.molecule.composition.formula.replace(" ", "")
+                        formula_map[key_str] = formula
+                    except Exception as e:
+                        print(f"Warning: could not extract formula for key '{key_str}': {e}")
+        finally:
+            env.close()
 
-    env.close()
     return formula_map
 
 

@@ -22,12 +22,6 @@ from qtaim_gen.source.utils.multi_vertical import (
     plan_phase,
     validate_schema_compatibility,
 )
-from qtaim_gen.source.scripts.helpers.multi_vertical_merge import (
-    build_phase,
-    scale_phase,
-    _build_shard_job,
-    _lmdb_is_scaled,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +250,21 @@ class TestSchemaCompatibility:
         }
         with pytest.raises(ValueError, match="bond_list_definition"):
             validate_schema_compatibility(configs_def)
+
+    def test_mismatched_effective_data_inputs_and_allowed_charges(self):
+        configs_inputs = {
+            "a": {"lmdb_locations": {"geom_lmdb": "g", "charge_lmdb": "c"}, "keys_data": {}, "keys_target": {}},
+            "b": {"lmdb_locations": {"geom_lmdb": "g"}, "keys_data": {}, "keys_target": {}},
+        }
+        with pytest.raises(ValueError, match="data_inputs"):
+            validate_schema_compatibility(configs_inputs)
+
+        configs_charges = {
+            "a": {"keys_data": {}, "keys_target": {}, "allowed_charges": [-1, 0, 1]},
+            "b": {"keys_data": {}, "keys_target": {}, "allowed_charges": None},
+        }
+        with pytest.raises(ValueError, match="allowed_charges"):
+            validate_schema_compatibility(configs_charges)
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +597,7 @@ def _fixture_element_set():
 
 def _base_graph_lmdb(out_dir: str, name: str, include_keys=None) -> str:
     """Build a real graph LMDB via BaseConverter (skip_scaling=True)."""
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.core.converter import BaseConverter
     os.makedirs(out_dir, exist_ok=True)
     cfg = {
@@ -635,6 +645,7 @@ _SKIP = {"length", "scaled", "split_name", "scaler_finalized"}
 
 def test_fit_scalers_raises_on_corrupt_graph(tmp_path):
     """fit no longer swallows load errors (the bug that masked the no-op)."""
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.utils.scaling import fit_scalers_on_lmdbs
     bad = str(tmp_path / "bad.lmdb")
     env = lmdb.open(bad, subdir=False, map_size=10 * 1024 * 1024)
@@ -650,6 +661,8 @@ def test_fit_scalers_raises_on_corrupt_graph(tmp_path):
 @requires_fixtures
 def test_fit_and_apply_scale_real_graphs(tmp_path):
     """Scaler actually fits and scales real graphs (catches the silent no-op)."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _lmdb_is_scaled
     from qtaim_gen.source.utils.scaling import (
         fit_scalers_on_lmdbs,
         apply_scalers_to_lmdb_inplace,
@@ -681,6 +694,7 @@ def test_fit_and_apply_scale_real_graphs(tmp_path):
 @requires_fixtures
 def test_apply_scalers_batched_multiple_batches(tmp_path):
     """Batched streaming apply handles >1 batch + final flush without dropping graphs."""
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.utils.scaling import (
         fit_scalers_on_lmdbs,
         apply_scalers_to_lmdb_inplace,
@@ -698,6 +712,8 @@ def test_apply_scalers_batched_multiple_batches(tmp_path):
 @requires_fixtures
 def test_apply_recovers_from_stale_temp(tmp_path):
     """A leftover .scaling.tmp from a prior crash is cleaned, source intact."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _lmdb_is_scaled
     from qtaim_gen.source.utils.scaling import (
         fit_scalers_on_lmdbs,
         apply_scalers_to_lmdb_inplace,
@@ -718,6 +734,8 @@ def test_apply_recovers_from_stale_temp(tmp_path):
 @requires_fixtures
 def test_build_shard_job_sharded_equivalence(tmp_path):
     """Sharded build covers the same graphs as an unsharded build (in-process)."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _build_shard_job
     cfg = _general_converter_config()
     elems = _fixture_element_set()
 
@@ -740,6 +758,12 @@ def test_build_shard_job_sharded_equivalence(tmp_path):
 @requires_fixtures
 def test_build_scale_pipeline_end_to_end(tmp_path):
     """build_phase -> scale_phase -> trainer load, plus resume no-ops."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import (
+        build_phase,
+        scale_phase,
+        _lmdb_is_scaled,
+    )
     cfg = _general_converter_config()
     elems = _fixture_element_set()
     out_dir = str(tmp_path / "out")

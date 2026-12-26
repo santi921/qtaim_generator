@@ -328,11 +328,8 @@ def test_merge_with_scaling(tmp_path):
 
         # Verify scaled metadata exists and is True
         scaled_value = txn.get(b'scaled')
-        if scaled_value:
-            is_scaled = pickle.loads(scaled_value)
-            # Note: This may not be True if scaling was skipped for some reason
-            # Just verify the metadata key exists
-            assert isinstance(is_scaled, bool), "scaled metadata should be a bool"
+        assert scaled_value is not None, "scaled metadata should exist"
+        assert pickle.loads(scaled_value) is True, "scaled metadata should be True"
 
     env.close()
 
@@ -407,14 +404,47 @@ def test_sharded_general_converter_schema_consistency_and_default_unfinalized_sc
     merged_folder = os.path.join(
         os.path.dirname(__file__), "test_files", "lmdb_tests", "generator_lmdbs_merged"
     )
-    shard_key_subsets = [
-        ["orca5", "orca5_uks"],       # contains open-shell UKS
-        ["orca5_rks", "orca6_rks"],   # closed-shell RKS singlets ONLY
-    ]
+    # Build stripped charge & fuzzy LMDBs where RKS singlets (orca5_rks, orca6_rks -> Shard 1)
+    # carry ZERO spin keys, so Shard 1 genuinely lacks spin keys on its own molecules.
+    clean_charge = str(tmp_path / "clean_charge.lmdb")
+    clean_fuzzy = str(tmp_path / "clean_fuzzy.lmdb")
+
+    src_c = lmdb.open(os.path.join(merged_folder, "merged_charge.lmdb"), subdir=False, readonly=True, lock=False)
+    dst_c = lmdb.open(clean_charge, subdir=False, map_size=50 * 1024 * 1024)
+    with src_c.begin() as rtxn, dst_c.begin(write=True) as wtxn:
+        for k, v in rtxn.cursor():
+            if k == b"length":
+                wtxn.put(k, v)
+                continue
+            d = pickle.loads(v)
+            if k in (b"orca5_rks", b"orca6_rks"):
+                for scheme_dict in d.values():
+                    if isinstance(scheme_dict, dict):
+                        scheme_dict.pop("spin", None)
+            wtxn.put(k, pickle.dumps(d))
+    dst_c.sync()
+    dst_c.close()
+    src_c.close()
+
+    src_f = lmdb.open(os.path.join(merged_folder, "merged_fuzzy.lmdb"), subdir=False, readonly=True, lock=False)
+    dst_f = lmdb.open(clean_fuzzy, subdir=False, map_size=50 * 1024 * 1024)
+    with src_f.begin() as rtxn, dst_f.begin(write=True) as wtxn:
+        for k, v in rtxn.cursor():
+            if k == b"length":
+                wtxn.put(k, v)
+                continue
+            d = pickle.loads(v)
+            if k in (b"orca5_rks", b"orca6_rks"):
+                d = {fk: fv for fk, fv in d.items() if "spin" not in fk}
+            wtxn.put(k, pickle.dumps(d))
+    dst_f.sync()
+    dst_f.close()
+    src_f.close()
+
     shard_dirs = []
     shard_feature_names = []
 
-    for shard_idx, inc_keys in enumerate(shard_key_subsets):
+    for shard_idx in range(2):
         shard_dir = tmp_path / f"shard_{shard_idx}"
         shard_dir.mkdir()
         cfg = {
@@ -430,26 +460,18 @@ def test_sharded_general_converter_schema_consistency_and_default_unfinalized_sc
             "lmdb_name": "graphs.lmdb",
             "lmdb_locations": {
                 "geom_lmdb": os.path.join(merged_folder, "merged_geom.lmdb"),
-                "charge_lmdb": os.path.join(merged_folder, "merged_charge.lmdb"),
-                "fuzzy_full_lmdb": os.path.join(merged_folder, "merged_fuzzy.lmdb"),
+                "charge_lmdb": clean_charge,
+                "fuzzy_full_lmdb": clean_fuzzy,
             },
             "charge_filter": ["bader", "hirshfeld"],
             "fuzzy_filter": ["mbis_fuzzy_spin", "elf_fuzzy"],
             "bonding_scheme": "structural",
-            "include_keys": inc_keys,
-            "shard_index": 0,
+            "shard_index": shard_idx,
             "total_shards": 2,
             "skip_scaling": True,
             # Omit save_unfinalized_scaler to verify default True when total_shards > 1
-            "n_workers": 1,
+            "n_workers": 2,
         }
-        # Partition manually via include_keys while setting shard_index/total_shards=1 for full subset
-        cfg["total_shards"] = 2
-        cfg["shard_index"] = shard_idx
-        cfg.pop("include_keys")
-        # Note: all_source_keys is ['orca5', 'orca5_rks', 'orca5_uks', 'orca6_rks']:
-        # i % 2 == 0 -> ['orca5', 'orca5_uks'] (has UKS!)
-        # i % 2 == 1 -> ['orca5_rks', 'orca6_rks'] (ONLY RKS singlets!)
         conv = GeneralConverter(cfg, config_path=str(shard_dir / "config.json"))
         assert conv.save_unfinalized_scaler is True
         info = conv.process(return_info=True)

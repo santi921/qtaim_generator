@@ -20,7 +20,7 @@ dependencies:
   - threadpoolctl>=3
 
   - pip:
-      - bson
+      - pymongo
       # lmdb >= 2.0 forbids opening the same env path twice in one process,
       # which existing converter tests rely on. Aligned with qtaim_embed.
       - lmdb<2
