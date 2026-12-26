@@ -11,9 +11,11 @@ dependencies:
   - pip
   - pytest
   - numpy>=2.0
+  - scipy
+  - pandas
   - pyarrow
   - tqdm
-  # charge/surface engines (core/charge_engine.py, core/surface_engine.py)
+  # charge/surface/qtaim engines (core/charge_engine.py, core/surface_engine.py, core/cp_search.py)
   - numba>=0.60
   - threadpoolctl>=3
 
@@ -25,4 +27,3 @@ dependencies:
 
     # Aligned with qtaim_embed/env.yml so a single conda env can host both
     # repos. The Composition pickle shim lives in qtaim_gen/__init__.py.
-    # keep pip-only extras here if needed

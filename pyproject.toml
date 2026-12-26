@@ -7,29 +7,37 @@ name = "qtaim_generator"
 version = "0.0.0"
 description = "QTAIM generator and utilities"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [ { name = "Santiago Vargas" } ]
 
 # Dependencies
 # Note: RDKit is best installed from conda (conda-forge) for full functionality and C++ dependencies.
 # If you prefer pip, there is a PyPI package `rdkit-pypi` but it may be limited compared to the conda build.
-dependencies = []
+dependencies = [
+    "numpy>=2.0",
+    "scipy",
+    "lmdb>=1.4.0,<2",
+    "pymatgen<2026.5",
+    "pandas",
+    "pyarrow",
+    "tqdm",
+    "bson",
+]
 # optional dependencies for parsl 
 [project.optional-dependencies]
 parsl = ["parsl[monitoring]>=2024.5.27; platform_system!='Windows'"]
 wandb = ["wandb>=0.15.0"]
 dev = ["pytest>=7.4.0", "pytest-cov>=7.0.0", "ruff>=0.0.285", "pytest-asyncio>=0.26.0"]
-# charge/surface engines (core/charge_engine.py, core/surface_engine.py)
-engine = ["numba>=0.60", "threadpoolctl>=3"]
+# charge/surface/qtaim engines (core/charge_engine.py, core/surface_engine.py, core/cp_search.py)
+engine = ["numba>=0.60", "threadpoolctl>=3", "scipy"]
+analysis = ["ase", "dscribe", "umap-learn", "matplotlib", "h5py"]
 
 
-[tool.setuptools]
-# Auto-discover packages in the repository
-packages = { find = {} }
+[tool.setuptools.packages.find]
+include = ["qtaim_gen*"]
 
 [tool.setuptools.package-data]
-# Chargemol reference densities for the DDEC6 port (scripts/gen_chargemol_data.py)
-"qtaim_gen.source.data" = ["chargemol_refs.npz"]
+"qtaim_gen" = ["**/*.ini", "**/*.json", "**/*.npz"]
 
 [project.scripts]
 # LMDB conversion
@@ -119,5 +127,12 @@ dependencies = [
     "python=3.11",
     "rdkit",
     "pymatgen<2026.5",
-    "lmdb>=1.4.0"
+    "numpy>=2.0",
+    "scipy",
+    "pandas",
+    "pyarrow",
+    "tqdm",
+    "numba>=0.60",
+    "threadpoolctl>=3",
+    "lmdb>=1.4.0,<2",
 ]

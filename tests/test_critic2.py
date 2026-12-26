@@ -42,6 +42,11 @@ AE_WFX_FOLDER = os.path.join(
     "rmechdb",
     "rmechdb_1056_step0_0_1",
 )
+FALLBACK_WFX_FOLDER = (
+    AE_WFX_FOLDER
+    if os.path.isfile(os.path.join(AE_WFX_FOLDER, "orca.wfx"))
+    else os.path.join(TEST_FILES, "charge_engine", "rmechdb_652_step10_0_2")
+)
 HAS_CRITIC2 = shutil.which("critic2") is not None
 
 
@@ -527,8 +532,12 @@ class TestEndToEnd:
         bcps = {k for k in result if k != "_meta"}
         assert bcps == {"0_1", "1_3", "2_3"}
 
+    @pytest.mark.skipif(
+        not os.path.isfile(os.path.join(FALLBACK_WFX_FOLDER, "orca.wfx")),
+        reason="wfx fixture not available",
+    )
     def test_skip_if_done(self, tmp_path):
-        folder = self._fresh_job(tmp_path, AE_WFX_FOLDER)
+        folder = self._fresh_job(tmp_path, FALLBACK_WFX_FOLDER)
         assert run_critic2_analysis(str(folder))
         mtime = (folder / "critic2.json").stat().st_mtime_ns
         assert run_critic2_analysis(str(folder))
@@ -537,8 +546,12 @@ class TestEndToEnd:
     def test_missing_wfx_returns_false(self, tmp_path):
         assert run_critic2_analysis(str(tmp_path)) is False
 
+    @pytest.mark.skipif(
+        not os.path.isfile(os.path.join(FALLBACK_WFX_FOLDER, "orca.wfx")),
+        reason="wfx fixture not available",
+    )
     def test_clean_removes_intermediates(self, tmp_path):
-        folder = self._fresh_job(tmp_path, AE_WFX_FOLDER)
+        folder = self._fresh_job(tmp_path, FALLBACK_WFX_FOLDER)
         assert run_critic2_analysis(str(folder), keep_intermediates=False)
         assert (folder / "critic2.json").exists()
         assert not (folder / "critic2_run.cri").exists()

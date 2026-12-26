@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**", "perf/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: qtaim_generator
+          environment-file: environment.yml
+
+      - name: Install package (non-editable) and dev tools
+        run: |
+          pip install --no-deps .
+          pip install ruff
+
+      - name: Verify wheel package layout
+        run: |
+          python -c "
+          import os, qtaim_gen
+          from setuptools import find_packages
+          pkgs = find_packages(include=['qtaim_gen*'])
+          for expected in (
+              'qtaim_gen',
+              'qtaim_gen.source.core',
+              'qtaim_gen.source.data',
+              'qtaim_gen.source.utils',
+              'qtaim_gen.source.scripts',
+              'qtaim_gen.source.scripts.helpers',
+              'qtaim_gen.source.analysis',
+          ):
+              assert expected in pkgs, f'Missing package: {expected}'
+          ini_path = os.path.join(os.path.dirname(qtaim_gen.__file__), 'source', 'data', 'settings.ini')
+          assert os.path.isfile(ini_path), f'Missing package data: {ini_path}'
+          "
+
+      - name: Check critical syntax and undefined names
+        run: ruff check --select E9,F63,F7,F82 qtaim_gen tests
+
+      - name: Run unit tests (without optional qtaim_embed / parsl)
+        run: |
+          pytest -q \
+            --ignore=tests/test_add_pos_z.py \
+            --ignore=tests/test_converter_configs.py \
+            --ignore=tests/test_general_converter_filters.py \
+            --ignore=tests/test_key_normalization.py \
+            --ignore=tests/test_lmdb.py \
+            --ignore=tests/test_lmdb_indexing.py \
+            --ignore=tests/test_patch_global_charge_spin.py \
+            --ignore=tests/test_restart_existing_keys.py \
+            --ignore=tests/test_scale_graphs.py \
+            --ignore=tests/test_scaler_merge.py \
+            --ignore=tests/test_sharded_converter.py \
+            --ignore=tests/test_poincare_hopf.py \
+            --ignore=tests/test_wavefunction.py \
+            --ignore=tests/test_recheck_allalpha_qtaim.py \
+            --ignore=tests/test_recheck_cp_labels.py

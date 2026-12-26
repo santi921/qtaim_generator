@@ -11,8 +11,13 @@ dependencies:
   - pip
   - pytest
   - numpy>=2.0
+  - scipy
+  - pandas
   - pyarrow
   - tqdm
+  # charge/surface/qtaim engines (core/charge_engine.py, core/surface_engine.py, core/cp_search.py)
+  - numba>=0.60
+  - threadpoolctl>=3
 
   - pip:
       - bson
