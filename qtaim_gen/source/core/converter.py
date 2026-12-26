@@ -847,11 +847,40 @@ class Converter:
                 self.close()
                 raise
 
-        attempted = self.existing_keys | self.existing_skipped_keys
-        pending = [
-            k for k in keys_to_iterate
-            if (k.decode("ascii") if isinstance(k, bytes) else str(k)) not in attempted
-        ]
+        if self.scaled:
+            # Already-scaled LMDB cannot accept unscaled graphs: treat previously
+            # skipped keys as already accounted for, but reject genuinely new keys.
+            attempted = self.existing_keys | self.existing_skipped_keys
+            new_keys = [
+                k for k in keys_to_iterate
+                if (k.decode("ascii") if isinstance(k, bytes) else str(k)) not in attempted
+            ]
+            if new_keys:
+                self.db.close()
+                raise RuntimeError(
+                    f"Cannot append {len(new_keys)} new key(s) in restart mode to already-scaled LMDB "
+                    f"'{self.file}' (would mix scaled and unscaled graphs). Run with skip_scaling=True "
+                    "until all keys are built, or rebuild with restart=False."
+                )
+            skipped_in_iter = [
+                k for k in keys_to_iterate
+                if (k.decode("ascii") if isinstance(k, bytes) else str(k)) in self.existing_skipped_keys
+            ]
+            if skipped_in_iter:
+                self.logger.warning(
+                    f"Restart mode on already-scaled LMDB '{self.file}': leaving "
+                    f"{len(skipped_in_iter)} previously skipped key(s) untouched "
+                    "(rebuild with restart=False or skip_scaling=True to retry them)."
+                )
+            pending = []
+        else:
+            # Unscaled LMDB: retry previously failed/skipped keys so backfilled
+            # descriptor records are picked up on --restart.
+            pending = [
+                k for k in keys_to_iterate
+                if (k.decode("ascii") if isinstance(k, bytes) else str(k)) not in self.existing_keys
+            ]
+
         if not pending:
             # If a prior run crashed before finalize() wrote schema metadata, run Phase 1 + finalize()
             if self.existing_graph_count > 0 and not self.has_schema_meta:
@@ -896,20 +925,21 @@ class Converter:
                     fh.write("done\n")
             return [], True
 
-        if self.scaled:
-            self.db.close()
-            raise RuntimeError(
-                f"Cannot append {len(pending)} new key(s) in restart mode to already-scaled LMDB "
-                f"'{self.file}' (would mix scaled and unscaled graphs). Run with skip_scaling=True "
-                "until all keys are built, or rebuild with restart=False."
-            )
-
         if self.total_shards > 1:
             done_path = os.path.join(
                 self.config_dict["lmdb_path"], f"shard_{self.shard_index}.done"
             )
             if os.path.exists(done_path):
                 os.remove(done_path)
+            merge_lock = os.path.join(
+                os.path.dirname(os.path.normpath(self.config_dict["lmdb_path"])),
+                ".auto_merge.lock",
+            )
+            if os.path.exists(merge_lock):
+                try:
+                    os.remove(merge_lock)
+                except OSError:
+                    pass
 
         self._replay_existing_unscaled_graphs()
         return pending, False
@@ -941,20 +971,55 @@ class Converter:
             )
             return
 
+        merged_dir = os.path.join(parent_dir, "merged")
+        merged_lmdb_file = os.path.join(merged_dir, "merged.lmdb")
         lock_path = os.path.join(parent_dir, ".auto_merge.lock")
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"shard_{self.shard_index}\n".encode("ascii"))
-            os.close(fd)
-        except FileExistsError:
-            self.logger.info("Auto-merge already claimed by a sibling shard; skipping.")
-            return
+
+        def _claim_lock() -> bool:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()}\nshard_{self.shard_index}\n".encode("ascii"))
+                os.close(fd)
+                return True
+            except FileExistsError:
+                return False
+
+        if not _claim_lock():
+            # If merged output already exists, another shard completed the merge for this wave.
+            if os.path.exists(merged_lmdb_file):
+                self.logger.info("Auto-merge already completed by a sibling shard; skipping.")
+                return
+            # Otherwise check whether the lock holder PID died mid-merge (e.g. SIGKILL).
+            stale_lock = False
+            try:
+                with open(lock_path, "r") as lfh:
+                    first_line = lfh.readline().strip()
+                holder_pid = int(first_line)
+                try:
+                    os.kill(holder_pid, 0)
+                except ProcessLookupError:
+                    stale_lock = True
+                except PermissionError:
+                    stale_lock = False
+            except Exception:
+                stale_lock = True
+
+            if not stale_lock:
+                self.logger.info("Auto-merge already claimed by a live sibling shard; skipping.")
+                return
+
+            self.logger.warning(f"Clearing stale auto-merge lock at {lock_path} and retrying.")
+            try:
+                os.remove(lock_path)
+            except OSError:
+                pass
+            if not _claim_lock():
+                self.logger.info("Auto-merge claimed by another shard during stale-lock recovery; skipping.")
+                return
 
         self.logger.info("=" * 60)
         self.logger.info("AUTO-MERGE: Starting automatic shard merging...")
         self.logger.info("=" * 60)
-
-        merged_dir = os.path.join(parent_dir, "merged")
         self.logger.info(f"Merging {len(shard_dirs)} shards into: {merged_dir}")
 
         try:
@@ -968,11 +1033,13 @@ class Converter:
             self.logger.info("=" * 60)
             self.logger.info(f"AUTO-MERGE COMPLETE: {merged_path}")
             self.logger.info("=" * 60)
-        except Exception as e:
+        except BaseException as e:
             try:
                 os.remove(lock_path)
             except OSError:
                 pass
+            if not isinstance(e, Exception):
+                raise
             self.logger.error(f"Auto-merge failed: {e}", exc_info=True)
             self.logger.error("You can manually merge with: Converter.merge_shards()")
 
@@ -1034,16 +1101,7 @@ class Converter:
         txn.commit()
         self.db.close()
 
-        if self.total_shards > 1:
-            done_path = os.path.join(lmdb_path, f"shard_{self.shard_index}.done")
-            with open(done_path, "w") as fh:
-                fh.write("done\n")
-
-        existing_keys = (
-            (getattr(self, "existing_keys", set()) | getattr(self, "existing_skipped_keys", set()))
-            if self.restart
-            else set()
-        )
+        existing_keys = set(getattr(self, "existing_keys", set())) if self.restart else set()
         failed_keys = set()
         for fail_list in self.fail_log_dict.values():
             failed_keys.update(fail_list)
@@ -1061,10 +1119,17 @@ class Converter:
             self.fail_log_dict.setdefault("unaccounted", []).extend(unaccounted)
             failed_keys.update(unaccounted)
 
-        all_skipped = set(getattr(self, "existing_skipped_keys", set())) | failed_keys
+        all_skipped = (
+            set(getattr(self, "existing_skipped_keys", set())) | failed_keys
+        ) - self._processed_source_keys
         if all_skipped:
             with open(self._skipped_sidecar, "w") as sfh:
                 json.dump({"skipped_keys": sorted(all_skipped)}, sfh, indent=2)
+        elif os.path.exists(self._skipped_sidecar):
+            try:
+                os.remove(self._skipped_sidecar)
+            except OSError:
+                pass
 
         print("error dict stats:")
         for key in self.fail_log_dict.keys():
@@ -1083,6 +1148,11 @@ class Converter:
                 f"silently consumed during phase-1 init). Environment or "
                 f"config is broken."
             )
+
+        if self.total_shards > 1:
+            done_path = os.path.join(lmdb_path, f"shard_{self.shard_index}.done")
+            with open(done_path, "w") as fh:
+                fh.write("done\n")
 
         if return_info:
             return {
@@ -1442,7 +1512,7 @@ class BaseConverter(Converter):
         else:
             key_str = str(key)
 
-        if self.restart and key_str in (self.existing_keys | self.existing_skipped_keys):
+        if self.restart and key_str in self.existing_keys:
             return (key_str, None, failures)
 
         try:
@@ -1480,6 +1550,30 @@ class BaseConverter(Converter):
             failures["graph"].append(key_str)
             return (key_str, None, failures)
 
+    def _bond_keys_for_source(self, source: str, all_bond_keys: set) -> set:
+        """Return bond feature keys attributable to ``source`` ('bond', 'qtaim', 'orca')."""
+        known = set(self._bond_keys_by_source.get(source, ()))
+        unclaimed = (
+            all_bond_keys
+            - self._bond_keys_by_source["bond"]
+            - self._bond_keys_by_source["qtaim"]
+            - self._bond_keys_by_source["orca"]
+        )
+        for fk in unclaimed:
+            if fk.startswith("orca_"):
+                if source == "orca":
+                    known.add(fk)
+            elif fk in ("fuzzy", "laplace", "ibsi") or (
+                self.bond_filter and fk in self.bond_filter
+            ):
+                if source == "bond":
+                    known.add(fk)
+            elif source == "bond" and "qtaim" not in self.data_inputs:
+                known.add(fk)
+            elif source == "qtaim" and "qtaim" in self.data_inputs:
+                known.add(fk)
+        return known
+
     def process(
         self,
         return_info=False,
@@ -1500,7 +1594,7 @@ class BaseConverter(Converter):
 
         pending_keys, all_done = self._prepare_restart_state(keys_to_iterate)
         if all_done:
-            if self.auto_merge and self.shard_index == self.total_shards - 1:
+            if self.auto_merge and self.total_shards > 1:
                 self._auto_merge_shards()
             if return_info:
                 return {
@@ -1661,7 +1755,7 @@ class QTAIMConverter(Converter):
         else:
             key_str = str(key)
 
-        if self.restart and key_str in (self.existing_keys | self.existing_skipped_keys):
+        if self.restart and key_str in self.existing_keys:
             return (key_str, None, failures)
 
         try:
@@ -1712,6 +1806,30 @@ class QTAIMConverter(Converter):
             failures["graph"].append(key_str)
             return (key_str, None, failures)
 
+    def _bond_keys_for_source(self, source: str, all_bond_keys: set) -> set:
+        """Return bond feature keys attributable to ``source`` ('bond', 'qtaim', 'orca')."""
+        known = set(self._bond_keys_by_source.get(source, ()))
+        unclaimed = (
+            all_bond_keys
+            - self._bond_keys_by_source["bond"]
+            - self._bond_keys_by_source["qtaim"]
+            - self._bond_keys_by_source["orca"]
+        )
+        for fk in unclaimed:
+            if fk.startswith("orca_"):
+                if source == "orca":
+                    known.add(fk)
+            elif fk in ("fuzzy", "laplace", "ibsi") or (
+                self.bond_filter and fk in self.bond_filter
+            ):
+                if source == "bond":
+                    known.add(fk)
+            elif source == "bond" and "qtaim" not in self.data_inputs:
+                known.add(fk)
+            elif source == "qtaim" and "qtaim" in self.data_inputs:
+                known.add(fk)
+        return known
+
     def process(
         self,
         return_info=False,
@@ -1732,7 +1850,7 @@ class QTAIMConverter(Converter):
 
         pending_keys, all_done = self._prepare_restart_state(keys_to_iterate)
         if all_done:
-            if self.auto_merge and self.shard_index == self.total_shards - 1:
+            if self.auto_merge and self.total_shards > 1:
                 self._auto_merge_shards()
             if return_info:
                 return {
@@ -1977,6 +2095,11 @@ class GeneralConverter(Converter):
 
         # Build reverse mapping: data_input name -> actual LMDB key in lmdb_dict
         # This resolves naming inconsistencies (e.g. "fuzzy" -> "fuzzy_full_lmdb" or "fuzzy_lmdb")
+        self._bond_keys_by_source: Dict[str, set] = {
+            "bond": set(),
+            "qtaim": set(),
+            "orca": set(),
+        }
         self._data_input_to_lmdb_key = {}
         available_lmdbs = set(self.config_dict.get("lmdb_locations", {}).keys())
         for lmdb_key, data_name in _lmdb_to_data_input.items():
@@ -2048,7 +2171,7 @@ class GeneralConverter(Converter):
             key_str = str(key)
 
         # Check restart
-        if not ignore_restart and self.restart and key_str in (self.existing_keys | self.existing_skipped_keys):
+        if not ignore_restart and self.restart and key_str in self.existing_keys:
             return (key_str, None, failures)
 
         try:
@@ -2228,17 +2351,29 @@ class GeneralConverter(Converter):
         else:
             selected_bond_definitions = bond_list
 
-        # Ensure all selected bonds have expected features (fill missing with 0.0)
+        # Ensure all selected bonds have expected features (fill missing with 0.0
+        # ONLY for bond descriptor sources that actually loaded for this molecule;
+        # under missing_data_strategy == "sentinel", missing bond sources must stay
+        # unset here so the sentinel backfill below writes sentinel_value instead).
         bond_keys_expected = set(self.keys_data.get("bond", ()))
         for bf in bond_feats.values():
             bond_keys_expected.update(bf.keys())
-        if bond_keys_expected and selected_bond_definitions:
+        missing_bond_keys: set = set()
+        if self.missing_data_strategy == "sentinel":
+            if failures["bonds"]:
+                missing_bond_keys.update(self._bond_keys_for_source("bond", bond_keys_expected))
+            if failures["qtaim"]:
+                missing_bond_keys.update(self._bond_keys_for_source("qtaim", bond_keys_expected))
+            if failures["orca"]:
+                missing_bond_keys.update(self._bond_keys_for_source("orca", bond_keys_expected))
+        zero_fill_bond_keys = bond_keys_expected - missing_bond_keys
+        if zero_fill_bond_keys and selected_bond_definitions:
             for bond_def in selected_bond_definitions:
                 bond_tuple = tuple(sorted(bond_def)) if not isinstance(bond_def, tuple) else bond_def
                 if bond_tuple not in bond_feats:
-                    bond_feats[bond_tuple] = {k: 0.0 for k in bond_keys_expected}
+                    bond_feats[bond_tuple] = {k: 0.0 for k in zero_fill_bond_keys}
                 else:
-                    for k in bond_keys_expected:
+                    for k in zero_fill_bond_keys:
                         if k not in bond_feats[bond_tuple]:
                             bond_feats[bond_tuple][k] = 0.0
 
@@ -2291,6 +2426,30 @@ class GeneralConverter(Converter):
             failures["graph"].append(key_str)
             return (key_str, None, failures)
 
+    def _bond_keys_for_source(self, source: str, all_bond_keys: set) -> set:
+        """Return bond feature keys attributable to ``source`` ('bond', 'qtaim', 'orca')."""
+        known = set(self._bond_keys_by_source.get(source, ()))
+        unclaimed = (
+            all_bond_keys
+            - self._bond_keys_by_source["bond"]
+            - self._bond_keys_by_source["qtaim"]
+            - self._bond_keys_by_source["orca"]
+        )
+        for fk in unclaimed:
+            if fk.startswith("orca_"):
+                if source == "orca":
+                    known.add(fk)
+            elif fk in ("fuzzy", "laplace", "ibsi") or (
+                self.bond_filter and fk in self.bond_filter
+            ):
+                if source == "bond":
+                    known.add(fk)
+            elif source == "bond" and "qtaim" not in self.data_inputs:
+                known.add(fk)
+            elif source == "qtaim" and "qtaim" in self.data_inputs:
+                known.add(fk)
+        return known
+
     def process(
         self,
         return_info=False,
@@ -2313,7 +2472,7 @@ class GeneralConverter(Converter):
 
         pending_keys, all_done = self._prepare_restart_state(keys_to_iterate)
         if all_done:
-            if self.auto_merge and self.shard_index == self.total_shards - 1:
+            if self.auto_merge and self.total_shards > 1:
                 self._auto_merge_shards()
             if return_info:
                 return {
@@ -2361,6 +2520,7 @@ class GeneralConverter(Converter):
                                 self.keys_data["atom"].append(feat_key)
                         sample_bond = next((v for v in bond_feats.values() if v), {})
                         for feat_key in sample_bond.keys():
+                            self._bond_keys_by_source["qtaim"].add(feat_key)
                             if feat_key not in self.keys_data["bond"]:
                                 self.keys_data["bond"].append(feat_key)
                     elif self.missing_data_strategy == "skip":
@@ -2421,6 +2581,7 @@ class GeneralConverter(Converter):
                                     self.keys_data["atom"].append(feat_key)
                             sample_orca_bond = next(iter(orca_bond_feats.values()), {})
                             for feat_key in sample_orca_bond.keys():
+                                self._bond_keys_by_source["orca"].add(feat_key)
                                 if feat_key not in self.keys_data["bond"]:
                                     self.keys_data["bond"].append(feat_key)
                             for feat_key in global_orca_feats.keys():
@@ -2444,6 +2605,7 @@ class GeneralConverter(Converter):
                         if bond_feats_from_lmdb:
                             sample_bond = next(iter(bond_feats_from_lmdb.values()), {})
                             for feat_key in sample_bond.keys():
+                                self._bond_keys_by_source["bond"].add(feat_key)
                                 if feat_key not in self.keys_data["bond"]:
                                     self.keys_data["bond"].append(feat_key)
                     elif self.missing_data_strategy == "skip":
