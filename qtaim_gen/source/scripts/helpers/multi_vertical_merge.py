@@ -23,6 +23,7 @@ from glob import glob
 
 import lmdb
 
+from qtaim_gen.source.utils.label_order import validate_lmdb_label_order
 from qtaim_gen.source.utils.multi_vertical import (
     MultiVerticalPipelineConfig,
     SplitPlan,
@@ -151,6 +152,11 @@ def build_phase(
             for i in range(n_eff):
                 shard_path = os.path.join(split_dir, f"shard_{i}.lmdb")
                 if _lmdb_is_complete(shard_path):
+                    validate_lmdb_label_order(
+                        shard_path,
+                        plan.converter_configs[vert.name].get("keys_target"),
+                        context=f"{vert.name}/{split_name}/shard_{i} ({shard_path})",
+                    )
                     print(f"[Build] Skipping {vert.name}/{split_name}/shard_{i} (complete)")
                     continue
                 jobs.append((vert.name, split_name, i, keys[i::n_eff], split_dir))

@@ -41,6 +41,7 @@ _SCHEMA_META_KEYS = (
     b"allowed_ring_size",
     b"allowed_charges",
     b"allowed_spins",
+    b"extra_dataset_info",
 )
 
 

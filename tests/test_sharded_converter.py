@@ -301,6 +301,7 @@ def test_merge_with_scaling(tmp_path):
             b'scaled', b'scaler_finalized', b'length', b'processed_source_keys',
             b'feature_names', b'feature_size', b'target_dict', b'element_set',
             b'allowed_ring_size', b'allowed_charges', b'allowed_spins',
+            b'extra_dataset_info',
         }
 
         for key, value in cursor:

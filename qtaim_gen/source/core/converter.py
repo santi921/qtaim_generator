@@ -43,6 +43,11 @@ from qtaim_gen.source.utils.lmdbs import (
     DROPPED_QTAIM_FIELDS,
 )
 from qtaim_gen.source.core.parse_orca import ORCA_PARSER_VERSION
+from qtaim_gen.source.utils.label_order import (
+    build_extra_dataset_info,
+    resolve_effective_label_names,
+    validate_label_names_against_expected,
+)
 from qtaim_gen.source.core.qtaim_embed import (
     split_graph_labels,
     get_include_exclude_indices,
@@ -207,6 +212,8 @@ class Converter:
         self.existing_skipped_keys: set = set()
         self.existing_graph_count: int = 0
         self.has_schema_meta: bool = False
+        self._existing_extra_raw: Optional[bytes] = None
+        self._existing_target_raw: Optional[bytes] = None
         self.scaled: bool = False
         self._closed_sources: bool = False
         
@@ -351,9 +358,11 @@ class Converter:
                     self.existing_skipped_keys = set()
 
             with self.db.begin(write=False) as txn:
+                self._existing_extra_raw = txn.get(b"extra_dataset_info")
+                self._existing_target_raw = txn.get(b"target_dict")
                 self.has_schema_meta = (
                     txn.get(b"feature_names") is not None
-                    and txn.get(b"target_dict") is not None
+                    and self._existing_target_raw is not None
                 )
                 psk_raw = txn.get(b"processed_source_keys")
                 if psk_raw is not None:
@@ -777,6 +786,12 @@ class Converter:
         return partitioned
 
 
+    def _extra_dataset_info_bytes(self) -> bytes:
+        return pickle.dumps(
+            build_extra_dataset_info(self.keys_target, self._existing_extra_raw),
+            protocol=-1,
+        )
+
     def _commit_write_buffer(self, write_buffer: list, total_graph_count: int) -> None:
         """Commit buffered graphs along with restart/provenance metadata atomically."""
         if not write_buffer:
@@ -788,6 +803,7 @@ class Converter:
             b"processed_source_keys",
             pickle.dumps(self._processed_source_keys, protocol=-1),
         )
+        txn.put(b"extra_dataset_info", self._extra_dataset_info_bytes())
         txn.put(b"length", pickle.dumps(total_graph_count, protocol=-1))
         txn.commit()
         self.logger.debug(f"Committed batch of {len(write_buffer)} items")
@@ -814,6 +830,22 @@ class Converter:
         """Validate restart state, replay existing unscaled graphs into scalers, and return pending keys."""
         if not self.restart:
             return keys_to_iterate, False
+
+        if (
+            self.existing_graph_count > 0
+            or self._existing_extra_raw is not None
+            or self._existing_target_raw is not None
+        ):
+            try:
+                validate_label_names_against_expected(
+                    self._existing_extra_raw,
+                    self._existing_target_raw,
+                    self.keys_target,
+                    context=self.file,
+                )
+            except Exception:
+                self.close()
+                raise
 
         attempted = self.existing_keys | self.existing_skipped_keys
         pending = [
@@ -991,6 +1023,7 @@ class Converter:
             txn.put("feature_names".encode("ascii"), pickle.dumps(feat_names, protocol=-1))
             txn.put("feature_size".encode("ascii"), pickle.dumps(feature_size, protocol=-1))
         txn.put("target_dict".encode("ascii"), pickle.dumps(self.keys_target, protocol=-1))
+        txn.put("extra_dataset_info".encode("ascii"), self._extra_dataset_info_bytes())
         txn.put("element_set".encode("ascii"), pickle.dumps(self.element_set, protocol=-1))
         txn.put("allowed_ring_size".encode("ascii"), pickle.dumps(
             self.config_dict.get("allowed_ring_size"), protocol=-1))
@@ -1177,13 +1210,76 @@ class Converter:
         # Keep .lmdb extension for consistency
         logger.info(f"Creating merged LMDB: {output_path}")
 
-        # Calculate total entries
+        # Pre-validate schema and label column ordering across all shards BEFORE
+        # creating merged_env or copying any graphs.
+        _merge_skip = set(_CONVERTER_META_KEYS)
+        _copy_meta = {
+            b"feature_names", b"feature_size", b"target_dict", b"element_set",
+            b"allowed_ring_size", b"allowed_charges", b"allowed_spins",
+            b"extra_dataset_info",
+        }
+        _schema_check_keys = (b"feature_names", b"feature_size", b"target_dict", b"element_set")
+
         total_entries = 0
+        first_shard_meta: dict = {}
+        first_shard_path: Optional[str] = None
+        shard_order_checks: List[Tuple[str, Optional[bytes], Optional[bytes], bool]] = []
+        any_target_meta = False
+
         for lmdb_path in shard_lmdbs:
             env = lmdb.open(lmdb_path, subdir=False, readonly=True, lock=False)
-            with env.begin() as txn:
-                total_entries += txn.stat()["entries"]
-            env.close()
+            try:
+                with env.begin() as txn:
+                    total_entries += txn.stat()["entries"]
+                    shard_meta = {}
+                    for mk in _copy_meta:
+                        v = txn.get(mk)
+                        if v is not None:
+                            shard_meta[mk] = v
+                    has_graphs = any(k not in _merge_skip for k, _ in txn.cursor())
+
+                    if shard_meta:
+                        for sk in _schema_check_keys:
+                            if sk in first_shard_meta and sk in shard_meta:
+                                v_ref = pickle.loads(first_shard_meta[sk])
+                                v_cur = pickle.loads(shard_meta[sk])
+                                if v_ref != v_cur:
+                                    raise ValueError(
+                                        f"Schema mismatch on '{sk.decode('ascii')}' between "
+                                        f"'{first_shard_path}' ({v_ref}) and '{lmdb_path}' ({v_cur})"
+                                    )
+                        for mk, mv in shard_meta.items():
+                            if mk not in first_shard_meta:
+                                first_shard_meta[mk] = mv
+                        if first_shard_path is None:
+                            first_shard_path = lmdb_path
+
+                    extra_raw = shard_meta.get(b"extra_dataset_info")
+                    target_raw = shard_meta.get(b"target_dict")
+                    if extra_raw is not None or target_raw is not None:
+                        any_target_meta = True
+                    shard_order_checks.append((lmdb_path, extra_raw, target_raw, has_graphs))
+            finally:
+                env.close()
+
+        if any_target_meta:
+            ref_label_order: Optional[Dict[str, List[str]]] = None
+            ref_label_shard: Optional[str] = None
+            for lmdb_path, extra_raw, target_raw, has_graphs in shard_order_checks:
+                if not has_graphs and extra_raw is None and target_raw is None:
+                    continue
+                cur_order = resolve_effective_label_names(
+                    extra_raw, target_raw, context=lmdb_path
+                )
+                if ref_label_order is None:
+                    ref_label_order = cur_order
+                    ref_label_shard = lmdb_path
+                elif cur_order != ref_label_order:
+                    raise ValueError(
+                        f"Label column order mismatch between '{ref_label_shard}' "
+                        f"(label_names={ref_label_order}) and '{lmdb_path}' "
+                        f"(label_names={cur_order})"
+                    )
 
         logger.info(f"Total entries to merge: {total_entries}")
 
@@ -1200,17 +1296,9 @@ class Converter:
             map_async=True
         )
 
-        # Copy all entries from shards, re-numbering graph keys and validating schema compatibility
-        _merge_skip = set(_CONVERTER_META_KEYS)
-        _copy_meta = {
-            b"feature_names", b"feature_size", b"target_dict", b"element_set",
-            b"allowed_ring_size", b"allowed_charges", b"allowed_spins",
-        }
-        _schema_check_keys = (b"feature_names", b"feature_size", b"target_dict", b"element_set")
+        # Copy all entries from shards, re-numbering graph keys
         total_copied = 0
         global_idx = 0
-        first_shard_meta: dict = {}
-        first_shard_path: Optional[str] = None
         merged_psk: set = set()
         try:
             with merged_env.begin(write=True) as dst_txn:
@@ -1222,28 +1310,6 @@ class Converter:
                             shard_psk_raw = src_txn.get(b"processed_source_keys")
                             if shard_psk_raw is not None:
                                 merged_psk.update(pickle.loads(shard_psk_raw))
-
-                            shard_meta = {}
-                            for mk in _copy_meta:
-                                v = src_txn.get(mk)
-                                if v is not None:
-                                    shard_meta[mk] = v
-
-                            if shard_meta:
-                                for sk in _schema_check_keys:
-                                    if sk in first_shard_meta and sk in shard_meta:
-                                        v_ref = pickle.loads(first_shard_meta[sk])
-                                        v_cur = pickle.loads(shard_meta[sk])
-                                        if v_ref != v_cur:
-                                            raise ValueError(
-                                                f"Schema mismatch on '{sk.decode('ascii')}' between "
-                                                f"'{first_shard_path}' ({v_ref}) and '{lmdb_path}' ({v_cur})"
-                                            )
-                                for mk, mv in shard_meta.items():
-                                    if mk not in first_shard_meta:
-                                        first_shard_meta[mk] = mv
-                                if first_shard_path is None:
-                                    first_shard_path = lmdb_path
 
                             cursor = src_txn.cursor()
                             for key, value in cursor:
