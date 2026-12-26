@@ -209,10 +209,10 @@ def test_merge():
     charge = []
     extra_val_dict = {}
 
-    # go through every folder in root and find in files in those folders
-    for folder in os.listdir(root_folder):
+    # go through every folder in root in deterministic sorted order
+    for folder in sorted(os.listdir(root_folder)):
         if os.path.isdir(root_folder + folder):
-            for file in os.listdir(root_folder + folder):
+            for file in sorted(os.listdir(root_folder + folder)):
                 if file.endswith(".in"):
                     inp_files.append(folder + "/" + file)
                     folder_list.append(folder)
