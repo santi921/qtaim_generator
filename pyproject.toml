@@ -46,6 +46,7 @@ include = ["qtaim_gen*"]
 json-to-lmdb = "qtaim_gen.source.scripts.json_to_lmdb:main"
 generator-to-embed = "qtaim_gen.source.scripts.helpers.generator_to_embed:main"
 multi-vertical-merge = "qtaim_gen.source.scripts.helpers.multi_vertical_merge:main"
+stamp-label-order = "qtaim_gen.source.scripts.helpers.stamp_label_order:main"
 horton-charges = "qtaim_gen.source.scripts.helpers.horton_charges:main"
 critic2-qtaim = "qtaim_gen.source.scripts.helpers.critic2_qtaim:main"
 audit-qtaim-connectivity = "qtaim_gen.source.scripts.helpers.audit_qtaim_connectivity:main"
