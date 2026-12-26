@@ -251,9 +251,8 @@ def test_merge():
             bonds_rdkit = get_bonds_from_rdkit(root_folder + xyz_file)
         except:
             bonds_rdkit = []
-            [molecule_graph.add_edge(bond[0], bond[1]) for bond in bonds_rdkit]
 
-        molecule_graph = MoleculeGraph.with_empty_graph(molecule)
+        molecule_graph = MoleculeGraph.from_empty_graph(molecule)
         molecule_graphs.append(molecule_graph)
         molecules.append(molecule)
 

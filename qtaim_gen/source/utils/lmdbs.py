@@ -412,7 +412,7 @@ def inp_files_2_lmdbs(
                 spin_multiplicity=spin,
             )
 
-            molecule_graph = MoleculeGraph.with_empty_graph(molecule)
+            molecule_graph = MoleculeGraph.from_empty_graph(molecule)
 
             if folder_paths is not None:
                 identifier = _derive_lmdb_key(os.path.dirname(file), root_dir)

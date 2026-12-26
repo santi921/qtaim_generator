@@ -131,6 +131,8 @@ def parse_charge_doc(charge_out_txt):
         atomic_dipole_index = 0
         trigger, trigger2 = False, False
         trigger_dipole = False
+        charge_dict = {}
+        atomic_dipole_dict = {}
         for line in f:
             if line == "\n" or len(line) < 3:
                 if trigger_dipole:
@@ -271,6 +273,7 @@ def parse_charge_base(charge_out_txt, corrected=False, dipole=True):
     # iterate over lines of the file
     with open(charge_out_txt, "r") as f:
         trigger2 = False
+        charge_dict = {}
 
         for line in f:
             if line == "\n" or len(line) < 3:
@@ -340,6 +343,7 @@ def parse_charge_chelpg(charge_out_txt):
     # iterate over lines of the file
     with open(charge_out_txt, "r") as f:
         trigger2 = False
+        charge_dict = {}
 
         for line in f:
             if trigger2:
@@ -450,6 +454,7 @@ def parse_charge_becke(charge_out_txt):
     with open(charge_out_txt, "r") as f:
         trigger2 = False
         trigger_dipole = False
+        charge_dict = {}
         atomic_dipole_dict = {}
 
         for line in f:
@@ -533,6 +538,8 @@ def parse_charge_doc_adch(charge_out_txt):
     with open(charge_out_txt, "r") as f:
         trigger = False
         trigger_dipole = False
+        charge_dict = {}
+        atomic_dipole_dict = {}
 
         for line in f:
             if line == "\n" or len(line) < 3:
@@ -1057,6 +1064,8 @@ def parse_fuzzy_doc(fuzzy_loc):
     data_ind = 0
     trigger_bool_real = False
     trigger_bool_local_block = False
+    dict_data_temp = {}
+    local_dict_temp = {}
 
     # iterate over lines of the file and print line if trigger is found
     with open(fuzzy_loc, "r") as f:
@@ -1119,6 +1128,7 @@ def parse_fuzzy_real_space(fuzzy_loc):
     trigger_data_block = "Atomic space"
 
     trigger_bool_real = False
+    dict_data_temp = {}
 
     # iterate over lines of the file and print line if trigger is found
     with open(fuzzy_loc, "r") as f:

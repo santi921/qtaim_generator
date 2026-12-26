@@ -8,6 +8,7 @@ dependencies:
   # pymatgen 2026.5.x split into a `pymatgen-core` distribution that drops
   # `pymatgen.core.composition` etc. -- avoid until they stabilize.
   - pymatgen<2026.5
+  - pymatgen-core<2026.5
   - pip
   - pytest
   - numpy>=2.0

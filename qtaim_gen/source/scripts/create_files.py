@@ -82,6 +82,9 @@ def main(argv=None):
             # print("bonds: {}".format(row["reactant_bonds"]))
             # create folder in json directory for each reaction
             QTAIM_loc = root + "QTAIM/"
+            qtaim_root_path = str(Path.home().joinpath(QTAIM_loc))
+            if not os.path.exists(qtaim_root_path):
+                os.makedirs(qtaim_root_path, exist_ok=True)
             QTAIM_loc_reactant = str(
                 Path.home().joinpath(QTAIM_loc, str(reaction_id), "reactants")
             )
@@ -91,9 +94,9 @@ def main(argv=None):
             # QTAIM_loc_reactant = root + "QTAIM/" + str(reaction_id) + "/reactants/"
             # QTAIM_loc_product = root + "QTAIM/" + str(reaction_id) + "/products/"
 
-            if not os.path.exists(root + "QTAIM/" + str(reaction_id)):
-                # os.mkdir(root + "QTAIM/" + str(reaction_id))
-                os.mkdir(str(Path.home().joinpath(QTAIM_loc, str(reaction_id))))
+            reaction_dir = str(Path.home().joinpath(QTAIM_loc, str(reaction_id)))
+            if not os.path.exists(reaction_dir):
+                os.mkdir(reaction_dir)
             if not os.path.exists(QTAIM_loc_reactant):
                 os.mkdir(QTAIM_loc_reactant)
             if not os.path.exists(QTAIM_loc_product):
@@ -164,7 +167,7 @@ def main(argv=None):
                     if molden_tf:
                         f.write(
                             "orca_2mkl "
-                            + str(Path.home().joinpath(folder, "input -molden"))
+                            + str(Path.home().joinpath(QTAIM_loc_reactant, "input -molden"))
                             + "\n"
                         )
 
@@ -172,7 +175,7 @@ def main(argv=None):
                         "{} ".format(multi_wfn_cmd)
                         + str(
                             Path.home().joinpath(
-                                QTAIM_loc_reactant, str(reaction_id), input_file_name
+                                QTAIM_loc_reactant, input_file_name
                             )
                         )
                         + " < {} | tee ".format(multi_wfn_options_file)
@@ -189,7 +192,7 @@ def main(argv=None):
                     if molden_tf:
                         f.write(
                             "orca_2mkl "
-                            + str(Path.home().joinpath(folder, "input -molden"))
+                            + str(Path.home().joinpath(QTAIM_loc_product, "input -molden"))
                             + "\n"
                         )
 
@@ -197,7 +200,7 @@ def main(argv=None):
                         "{} ".format(multi_wfn_cmd)
                         + str(
                             Path.home().joinpath(
-                                QTAIM_loc_product, str(reaction_id), input_file_name
+                                QTAIM_loc_product, input_file_name
                             )
                         )
                         + " < {} | tee ".format(multi_wfn_options_file)
