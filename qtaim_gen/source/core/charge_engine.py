@@ -488,13 +488,35 @@ def density(pts, coords, basis, wfx, phi2=None):
     """rho (MOs + EDF core) and spin density (fdens / fspindens); phi2, the squared
     occupied MO values at pts, when the caller has them already."""
     if phi2 is None:
-        phi2 = orbital_values(pts, coords, basis) ** 2
+        return density_pass(pts, coords, basis, wfx)[:2]
     rho_a = phi2 @ basis["occ_a"]
     rho_b = phi2 @ basis["occ_b"]
     rho = rho_a + rho_b
     if len(wfx["edf_center"]):
         rho += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
     return rho, rho_a - rho_b
+
+
+def density_pass(pts, coords, basis, wfx, cols=None, cts=()):
+    """One evaluation of the occupied MOs for density() and what else a grid pass takes from
+    it: returns (rho, spin, the squared values of the occupied MOs in cols or None, the values
+    of the cts orbitals as orbital_values gives them, a list). On a torch device (gpu_device)
+    the products with the occupations are taken there, so the points x MOs values never come
+    to the host."""
+    device = gpu_device(len(pts))
+    if device:
+        from qtaim_gen.source.core import gpu_kernels
+
+        (rho_a, rho_b), phi2, extra = gpu_kernels.orbital_products(
+            pts, coords, basis, (basis["occ_a"], basis["occ_b"]), cols, cts, device)
+        rho = rho_a + rho_b
+        if len(wfx["edf_center"]):
+            rho += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
+        return rho, rho_a - rho_b, phi2, extra
+    res = orbital_values(pts, coords, basis, cts=cts)
+    phi2 = (res[0] if cts else res) ** 2
+    rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
+    return rho, spin, None if cols is None else phi2[:, cols], res[1:] if cts else []
 
 
 BECKE_FIRST = 5  # nearest atoms whose factors _becke multiplies in for every atom at once
@@ -811,6 +833,11 @@ def _mbis_cycle(tmpden, pairs, mshell, pop, sig, block=4096):
     from the mbis_pairs cache."""
     pptr, pj, pd, maxpairs = pairs
     amp, dmax, dmax_atom = _mbis_amp_dmax(mshell, pop, sig)
+    device = gpu_device(len(pj))
+    if device:
+        from qtaim_gen.source.core import gpu_kernels
+
+        return gpu_kernels.mbis_map(tmpden, pairs, amp, sig, dmax, device)
     ppop, psig = _mbis_map_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, block,
                                   maxpairs * MBIS_MAXSHELL)
     return ppop.sum(axis=0), psig.sum(axis=0)
@@ -1881,6 +1908,8 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
             fcomp = np.zeros((nat, len(f_occ)))
         t["fukui"] = time.perf_counter() - t0
     nelec_grid = 0.0
+    # the occupied orbitals whose squared values the Fukui step takes from the density pass
+    fukui_cols = occ_cols if fukui_ok and reuse_occ else None
 
     for b in range(nat):
         pts = grid_pts + coords[b]
@@ -1889,20 +1918,18 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
             # one pass for the density, its derivatives (ELF, IBSI) and the Fukui orbitals: the
             # values come from the derivative kernel's primitives (roundoff-level against the
             # full_set 0 pass, which needs no derivatives)
-            d = density_derivatives(pts, wfx, basis, elf_only=not deriv_fuzzy, phi2=True,
+            d = density_derivatives(pts, wfx, basis, elf_only=not deriv_fuzzy,
+                                    phi2=False if fukui_cols is None else fukui_cols,
                                     cts=(vbasis["ct"],) if fukui_ok and share_prims else ())
-            phi2 = d.pop("phi2")
+            phi2_occ = d.pop("phi2", None)
             if fukui_ok and share_prims:
                 vphi = d.pop("cts")[0]
             rho, spin = d["rho"], d["spin"]
-        elif fukui_ok and share_prims:
-            phi, vphi = orbital_values(pts, coords, basis, cts=(vbasis["ct"],))
-            phi2 = phi ** 2
-            del phi
-            rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
         else:
-            phi2 = orbital_values(pts, coords, basis) ** 2
-            rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
+            rho, spin, phi2_occ, extra = density_pass(pts, coords, basis, wfx, cols=fukui_cols,
+                                                      cts=(vbasis["ct"],) if fukui_ok and share_prims else ())
+            if extra:
+                vphi = extra[0]
         # at full_set 1 the merged pass is the derivative pass, timed as such
         t["derivatives" if level1 else "density"] += time.perf_counter() - t0
         t0 = time.perf_counter()
@@ -1963,7 +1990,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
                 if not share_prims:
                     vphi = orbital_values(pts, coords, vbasis)
                 if reuse_occ:
-                    fcomp[b, f_occd] = hw @ phi2[:, occ_cols]
+                    fcomp[b, f_occd] = hw @ phi2_occ
                     fcomp[b, f_virt] = hw @ vphi ** 2
                 else:
                     fcomp[b] = hw @ vphi ** 2

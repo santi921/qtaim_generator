@@ -1,6 +1,7 @@
 #!/bin/bash
-# GPU route, step G2 (docs/engine_roadmap/gpu_plan.md): the gpu_kernels tests on an A100, then the
-# kernel benchmark against the numba route at 1 thread, on one shared A100 (0.25 GPU node).
+# GPU route, steps G2 and G3 (docs/engine_roadmap/gpu_plan.md): the gpu_kernels tests on an A100,
+# then the kernel benchmark (grid passes and the MBIS map) against the numba route at 1 thread, on
+# one shared A100 (0.25 GPU node).
 #
 #   sbatch --export=ALL,CODE=$CODE,LIST=$WORK/jobs.txt gpu_kernel_bench_nersc.slurm
 #
@@ -59,6 +60,6 @@ if [ -n "${SWEEP:-}" ]; then
   for be in $SWEEP; do
     echo "== block elements $be"
     python $CODE/scripts/perf/gpu_kernel_bench.py --device cuda --list $OUT.sweep.txt --atoms 1 \
-      --block_elements $be --block_max 65536 --out $OUT.sweep.jsonl
+      --block_elements $be --block_max 65536 --mbis 0 --out $OUT.sweep.jsonl
   done
 fi

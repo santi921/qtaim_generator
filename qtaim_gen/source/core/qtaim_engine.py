@@ -126,7 +126,7 @@ def density_derivatives(pts, wfx, basis, block=DERIV_BLOCK, hessian=True, elf_on
     second derivatives. Each block is reduced to per-point scalars in its worker.
 
     With hessian or elf_only, phi2=True also returns the squared MO values ("phi2", points x
-    MOs) and cts (coefficient matrices over the same primitives) the values of those
+    MOs; phi2 = an index array: those MOs only) and cts (coefficient matrices over the same primitives) the values of those
     orbitals ("cts", a list), from the same primitive values: the charge engine's full_set 1
     pass takes the density and the Fukui orbitals from here instead of a separate evaluation.
 
@@ -135,11 +135,14 @@ def density_derivatives(pts, wfx, basis, block=DERIV_BLOCK, hessian=True, elf_on
     steps and bond paths need nothing else."""
     pts = np.ascontiguousarray(pts, dtype=float)
     n = len(pts)
+    phi2_cols = None if isinstance(phi2, bool) else np.asarray(phi2)
+    phi2 = phi2_cols is not None or phi2
     device = gpu_device(n)
     if device:
         from qtaim_gen.source.core import gpu_kernels
 
-        return gpu_kernels.density_derivatives(pts, wfx, basis, hessian, elf_only, phi2, cts, extras, device)
+        return gpu_kernels.density_derivatives(pts, wfx, basis, hessian, elf_only,
+                                               phi2 if phi2_cols is None else phi2_cols, cts, extras, device)
     coords = wfx["coords"]
     ct, occ = basis["ct"], basis["occ"]
     dspin = basis["occ_a"] - basis["occ_b"]
@@ -155,7 +158,10 @@ def density_derivatives(pts, wfx, basis, block=DERIV_BLOCK, hessian=True, elf_on
     if (phi2 or cts) and not ((hessian or elf_only) and extras):
         raise ValueError("phi2 and cts need hessian or elf_only, with extras")
     if phi2:
-        out["phi2"] = np.zeros((n, ct.shape[1]))
+        # selected MOs: the memory layout of full[:, cols] (column-major), so a caller's BLAS
+        # product with it rounds as it did when the selection was made from the full array
+        out["phi2"] = (np.zeros((n, ct.shape[1])) if phi2_cols is None
+                       else np.zeros((n, len(phi2_cols)), order="F"))
     if cts:
         out["cts"] = [np.zeros((n, c.shape[1])) for c in cts]
     if not n:
@@ -204,7 +210,7 @@ def density_derivatives(pts, wfx, basis, block=DERIV_BLOCK, hessian=True, elf_on
             return
         phi2 = phi * phi
         if "phi2" in out:
-            out["phi2"][idx] = phi2
+            out["phi2"][idx] = phi2 if phi2_cols is None else phi2[:, phi2_cols]
         for c, o in zip(cts, out.get("cts", ())):
             o[idx] = prim[0] @ c[cols]
         out["rho_mo"][idx] = rho_mo
