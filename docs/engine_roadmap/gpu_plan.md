@@ -112,6 +112,106 @@ code at 1e91e98, numba 0.68.0 at 1 thread on the GPU node's EPYC 7763, 42 min; r
   with the occupations: ask for the needed columns and reduce on the device; (2) one fused CUDA
   kernel for the primitive build. The matrix products are then the floor.
 
+Second A100 run (2026-12-28, NERSC job 64095411, same node type, QOS and 12 jobs as 64092134,
+code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64095411.txt`):
+
+- tests/test_gpu_kernels.py on CUDA: 57 passed, the MBIS map's bit-for-bit repeat included.
+- Grid passes through the switch, as `charge_engine.run` now calls them (4 Fukui columns), numba
+  at 1 thread / device / ratio, seconds per atom grid; device seconds before -> after the
+  download removal:
+
+  | job | atoms | density pass (full_set 0) | elf pass (full_set 1) | density pass device s | elf pass device s |
+  |---|---|---|---|---|---|
+  | PuNO5Cl3 TZVPD | 10 | 0.12 / 0.014 / 9 | 0.44 / 0.030 / 15 | 0.022 -> 0.014 | 0.038 -> 0.030 |
+  | NpN6O18 TZVPP | 25 | 0.75 / 0.036 / 21 | 2.55 / 0.077 / 33 | 0.054 -> 0.036 | 0.095 -> 0.077 |
+  | CmC16N8S8 TZVP | 38 | 0.74 / 0.038 / 19 | 2.37 / 0.079 / 30 | 0.064 -> 0.038 | 0.108 -> 0.079 |
+  | CmC16N8S8 TZVPP | 38 | 0.73 / 0.038 / 19 | 2.35 / 0.078 / 30 | 0.063 -> 0.038 | 0.105 -> 0.078 |
+  | BkC28H32 TZVPP | 61 | 0.84 / 0.039 / 21 | 2.80 / 0.081 / 34 | 0.059 -> 0.039 | 0.101 -> 0.081 |
+  | AmC27N2H42I SVP | 73 | 0.87 / 0.036 / 24 | 2.88 / 0.076 / 38 | 0.059 -> 0.036 | 0.100 -> 0.076 |
+  | NpC27N2H42I TZVPP | 73 | 0.85 / 0.037 / 23 | 2.82 / 0.074 / 38 | 0.058 -> 0.037 | 0.098 -> 0.074 |
+  | NpSi6C33H63 TZVP | 103 | 1.17 / 0.045 / 26 | 4.01 / 0.092 / 44 | 0.071 -> 0.045 | 0.121 -> 0.092 |
+  | AmC58H52N2S4 TZVP | 118 | 1.05 / 0.055 / 19 | 3.37 / 0.097 / 35 | 0.072 -> 0.055 | 0.116 -> 0.097 |
+  | UC58H52N2S4 TZVPP | 118 | 2.06 / 0.059 / 35 | 7.01 / 0.125 / 56 | 0.097 -> 0.059 | 0.164 -> 0.125 |
+  | UC72H60N3P6Se6 SVP | 148 | 2.10 / 0.048 / 43 | 7.21 / 0.101 / 71 | 0.102 -> 0.048 | 0.157 -> 0.101 |
+  | UC84N3H114O9 SVP | 211 | 0.77 / 0.032 / 24 | 2.54 / 0.064 / 40 | 0.074 -> 0.032 | 0.109 -> 0.064 |
+
+  | pass | E: min / median / max | E from the summed times (first run) | primitive build % | download % | peak device memory |
+  |---|---|---|---|---|---|
+  | density | 9 / 22 / 44 | 25.2 (values: 14.6) | 34-55 | 2-6 | 1.13 GB |
+  | elf | 15 / 36 / 72 | 41.5 (30.9) | 42-55 | 2-12 | 1.39 GB |
+  | hessian | 17 / 31 / 60 | 34.9 (35.6) | 38-56 | 2-10 | 1.79 GB |
+
+  The primitive build is now about half of the device time; agreement within 2.6e-13 relative
+  (the density and elf passes now compare phi2 columns and products of 1e4-size values).
+- MBIS map at 55c50f5 (charge grid, 5 evaluations per job): slower than one core.
+
+  | job | atoms | pairs (million) | numba s / device s / ratio | peak device memory |
+  |---|---|---|---|---|
+  | PuNO5Cl3 TZVPD | 10 | 1.1 | 0.068 / 0.077 / 0.9 | 0.25 GB |
+  | NpN6O18 TZVPP | 25 | 3.5 | 0.074 / 0.165 / 0.4 | 0.74 GB |
+  | CmC16N8S8 TZVP | 38 | 9.1 | 0.196 / 0.328 / 0.6 | 1.14 GB |
+  | BkC28H32 TZVPP | 61 | 19.7 | 0.365 / 0.489 / 0.7 | 1.30 GB |
+  | AmC27N2H42I SVP | 73 | 23.8 | 0.442 / 0.616 / 0.7 | 1.36 GB |
+  | NpSi6C33H63 TZVP | 103 | 33.3 | 0.636 / 0.835 / 0.8 | 1.52 GB |
+  | UC58H52N2S4 TZVPP | 118 | 36.1 | 0.670 / 0.841 / 0.8 | 1.58 GB |
+  | UC72H60N3P6Se6 SVP | 148 | 47.4 | 0.886 / 1.136 / 0.8 | 1.76 GB |
+  | UC84N3H114O9 SVP | 211 | 76.5 | 1.379 / 1.655 / 0.8 | 2.19 GB |
+
+  Every evaluation repeated bit for bit on the A100; agreement with numba within 3.3e-13 of the
+  largest value. The device time is about 0.09 s per chunk whatever the chunk holds: [I]
+  `segment_reduce` sums a segment in one device thread, and an atom's segment was as long as the
+  chunk's points. Changed at 4fe75b1 (partial sums of `MBIS_SEGMENT` = 128 pairs, then a second
+  level; one gather per pair).
+
+- MBIS map at 4fe75b1 (NERSC job 64096532, the same 12 jobs, 8 evaluations each, 12 min;
+  `nersc_64096532.txt`): 6.0-6.4x one core on the 11 jobs of 25 atoms and more (10.8x at 10
+  atoms), 6.2x from the summed times; 3.0 ns per pair on the device against 18.5 ns on one
+  core; e.g. 73 atoms 0.443 -> 0.072 s, 211 atoms 1.385 -> 0.230 s per evaluation. Repeats
+  bit for bit; within 8.1e-15 of the numba map; peak device memory 0.5-3.0 GB.
+- Reading [I]. With E_d and E_m the cores one A100 replaces on the derivative pass and on the
+  MBIS map, a GPU node gives R = min(0.5 / (1 - f), 1 / (32 (f_d / E_d + f_m / E_m))) CPU nodes.
+  openac shares: f_d = 0.36, f_m = 0.42.
+
+  | derivative pass E_d | MBIS map E_m | MBIS on | R |
+  |---|---|---|---|
+  | 41.5 (measured) | - | the node's 64 cores | 0.78 (core-bound) |
+  | 41.5 (measured) | 6.2 (measured) | the A100s | 0.41 (A100-bound) |
+  | 41.5 (measured) | 6.2 (measured) | A100s for a third of the MBIS work, cores for the rest | 1.0 |
+  | 41.5 | 82 | the A100s | 2.3 (the cap) |
+  | 80 | 50 | the A100s | 2.3 (the cap) |
+
+  The torch route as it stands makes a GPU node worth 0.8-1.0 CPU nodes on openac. The MBIS map
+  is the limit: its numba kernel skips terms by the cutoffs and costs 3 ns per shell term, and
+  the torch version is about 20 passes over points x shells arrays, bound by memory traffic. A
+  fused CUDA kernel (one pass: exp, share and the partial sums per pair) is the way to an E_m of
+  50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
+  way to write CUDA kernels (a new dependency), which is the next decision.
+
+Download removal and G3 (2026-12-28, code at 55c50f5; local, torch CPU device):
+
+- `gpu_kernels.orbital_products`: phi^2 times the occupations on the device, plus the squared
+  values of selected MOs and the cts orbitals. `charge_engine.density` and the new `density_pass`
+  (the full_set 0 grid pass of `run`) use it; `density_derivatives(phi2=columns)` returns only the
+  Fukui frontier columns from the full_set 1 pass. The points x MOs array no longer comes to the
+  host in either pass.
+- Numba route: `charge_engine.run` byte-identical to trunk (a34ac4b) at full_set 0 and 1, with
+  the Fukui functions, on the two fixtures. The column selection keeps the memory layout of
+  `full[:, columns]` (column-major): a row-major copy changed the Fukui values by 1e-15 through
+  the BLAS product.
+- `gpu_kernels.mbis_map` behind the same switch (`_mbis_cycle`; the Jacobian and the objective
+  stay on the host, 3-6% and 1.5% of fit time). Each point's terms are summed, then each atom's
+  pairs within a chunk of 2^22 pairs (a permutation built once per pair list), then the chunks:
+  no scatter-add, whose order is not fixed on CUDA. 16 bytes per pair on the device.
+- tests/test_gpu_kernels.py (32 tests): the products, the column selection (bits and layout on
+  the numba route), `density_pass` through the switch, the MBIS map along 12 plain iterations
+  within 1e-11 of the largest value, repeated bit for bit, in one chunk and in many, and its
+  device copy's lifetime; charge_engine.run at full_set 0 and 1 with Fukui through the switch.
+- charge_engine.run at full_set 1, numba route vs device route, 6 jobs of 4-17 atoms: mbis
+  within 8.4e-13 e, mbis_fuzzy_density 1.3e-12 e, hirshfeld, adch, cm5, becke, vdd 2.3e-13 e,
+  elf_fuzzy 1.1e-13; one check fit 641 instead of 560 cycles (Mg2+ cluster, P1b), same selection.
+- The engine suites pass on the numba route (116 tests with the kernel and version tests) and
+  with `QTAIM_GEN_DEVICE=cpu` (91).
+
 G1 (2026-12-28, local, torch 2.11.0 CPU device; no CUDA run yet):
 
 - `core/gpu_kernels.py`: `orbital_values` and `density_derivatives` (every option of the numba
