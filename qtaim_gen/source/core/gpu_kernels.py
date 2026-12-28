@@ -26,6 +26,7 @@ BLOCK_ELEMENTS = 1 << 22  # points x primitives of one block: 32 MB per primitiv
 BLOCK_MIN = 256  # points per block, whatever the primitive count
 BLOCK_MAX = 8192
 MBIS_CHUNK_PAIRS = 1 << 22  # (atom, distance) pairs per chunk of the MBIS map: 200 MB per shell-term array
+MBIS_SEGMENT = 128  # pairs per partial sum of an atom's pairs (a long sum in one device thread is slow)
 
 _DEVICE_COPIES = {}  # (id(array), device) -> tensor, dropped when the array is collected
 _DEVICE_LOCK = threading.RLock()  # reentrant: a collection inside the lock may run a finalizer
@@ -279,7 +280,9 @@ def density_derivatives(pts, wfx, basis, hessian=True, elf_only=False, phi2=Fals
 class _MbisPairs:
     """Device copy of an MBIS pair list (charge_engine.mbis_pairs) with what a fixed summation
     order needs: the pairs in chunks of whole points, and per chunk the permutation that sorts
-    its pairs by atom and each atom's pair count. 16 bytes per pair on the device."""
+    its pairs by atom, the lengths of the partial sums each atom's pairs are cut into
+    (MBIS_SEGMENT pairs, then the rest) and each atom's number of partial sums. 16 bytes per
+    pair on the device."""
 
     def __init__(self, tmpden, pairs, device):
         pptr, pj, pd, _ = pairs
@@ -298,8 +301,12 @@ class _MbisPairs:
             if s1 > s0:
                 order = np.argsort(pj[s0:s1], kind="stable").astype(np.int32)
                 per_atom = np.bincount(pj[s0:s1], minlength=self.nat)
+                parts = -(-per_atom // MBIS_SEGMENT)
+                part_len = np.full(parts.sum(), MBIS_SEGMENT, dtype=np.int64)
+                has = parts > 0
+                part_len[np.cumsum(parts)[has] - 1] = per_atom[has] - (parts[has] - 1) * MBIS_SEGMENT
                 self.chunks.append((p0, p1, s0, s1, torch.as_tensor(order, device=device),
-                                    torch.as_tensor(per_atom, device=device)))
+                                    torch.as_tensor(part_len, device=device), torch.as_tensor(parts, device=device)))
             p0 = p1
 
     def weights(self, tmpden, device):
@@ -315,10 +322,10 @@ def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
     populations and the integral part of the new widths. amp, dmax: charge_engine._mbis_amp_dmax
     (zero amplitude and dmax -1 for the shells an atom does not have).
 
-    Every sum has a fixed order (a point's terms, then each atom's pairs within a chunk, then
-    the chunks), with no scatter-add, so an evaluation repeats bit for bit on one device. The
-    order differs from the numba route's (per block of points), so the two agree at roundoff
-    level."""
+    Every sum has a fixed order (a point's terms; each atom's pairs within a chunk, in partial
+    sums of MBIS_SEGMENT pairs; then the chunks), with no scatter-add, so an evaluation repeats
+    bit for bit on one device. The order differs from the numba route's (per block of points),
+    so the two agree at roundoff level."""
     key = (id(pairs[1]), str(device))
     with _DEVICE_LOCK:
         mp = _MBIS_PAIRS.get(key)
@@ -327,19 +334,20 @@ def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
             weakref.finalize(pairs[1], _MBIS_PAIRS.pop, key, None)
         elif mp.tmpden() is not tmpden:
             mp.weights(tmpden, device)
-    amp_d = torch.as_tensor(amp, device=device)
-    dmax_d = torch.as_tensor(dmax, device=device)
-    sig_d = torch.as_tensor(np.where(amp > 0, sig, 1.0), device=device)
-    ppop = torch.zeros(amp.shape, dtype=torch.float64, device=device)
-    psig = torch.zeros(amp.shape, dtype=torch.float64, device=device)
-    for p0, p1, s0, s1, order, per_atom in mp.chunks:
-        j, d = mp.pj[s0:s1], mp.pd[s0:s1, None]
-        t = amp_d[j] * torch.exp(-d / sig_d[j])
-        t = torch.where((d <= dmax_d[j]) & (t >= MBIS_DENCUT), t, 0.0)
+    nshell = amp.shape[1]
+    # amplitude, width and reach of every shell, one gather per pair
+    table = torch.as_tensor(np.stack([amp, np.where(amp > 0, sig, 1.0), dmax], axis=2), device=device)
+    total = torch.zeros((amp.shape[0], 2 * nshell), dtype=torch.float64, device=device)
+    for p0, p1, s0, s1, order, part_len, parts in mp.chunks:
+        d = mp.pd[s0:s1, None]
+        g = table[mp.pj[s0:s1]]
+        t = g[:, :, 0] * torch.exp(-d / g[:, :, 1])
+        t = torch.where((d <= g[:, :, 2]) & (t >= MBIS_DENCUT), t, 0.0)
         count = mp.count[p0:p1]
         rho0 = torch.segment_reduce(t.sum(dim=1), "sum", lengths=count)
         share = torch.where(rho0 > 0, mp.w[p0:p1] / rho0, 0.0)
         f = t * torch.repeat_interleave(share, count)[:, None]
-        ppop += torch.segment_reduce(f[order], "sum", lengths=per_atom)
-        psig += torch.segment_reduce((f * d)[order], "sum", lengths=per_atom)
-    return ppop.cpu().numpy(), psig.cpu().numpy()
+        partial = torch.segment_reduce(torch.cat([f, f * d], dim=1)[order], "sum", lengths=part_len)
+        total += torch.segment_reduce(partial, "sum", lengths=parts)
+    total = total.cpu().numpy()
+    return np.ascontiguousarray(total[:, :nshell]), np.ascontiguousarray(total[:, nshell:])

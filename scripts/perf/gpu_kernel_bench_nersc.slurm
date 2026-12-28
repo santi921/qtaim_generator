@@ -7,7 +7,8 @@
 #
 # LIST: raw job folders, one per line (wavefunctions are rebuilt into $WORK/wfx, kept between runs),
 # or orca.wfx paths. Optional: WORK, ATOMS (atom grids per job, default 3), SWEEP (BLOCK_ELEMENTS
-# values for a block-size sweep on the first, middle and last job), ORCA_2MKL.
+# values for a block-size sweep on the first, middle and last job), TESTS=0 (skip the tests),
+# BENCH (extra gpu_kernel_bench.py flags, e.g. "--passes '' --mbis 10"), ORCA_2MKL.
 #SBATCH -A gen0039_g
 #SBATCH -C gpu
 #SBATCH -q shared
@@ -36,8 +37,10 @@ OUT=$WORK/out/${SLURM_JOB_ID:-local}
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 python -c "import torch, numba; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), 'numba', numba.__version__)"
 
-echo "== tests on cuda"
-( cd $CODE && QTAIM_GEN_TEST_DEVICE=cuda python -m pytest tests/test_gpu_kernels.py -q -p no:cacheprovider ) || echo "tests exited with $?"
+if [ "${TESTS:-1}" != 0 ]; then
+  echo "== tests on cuda"
+  ( cd $CODE && QTAIM_GEN_TEST_DEVICE=cuda python -m pytest tests/test_gpu_kernels.py -q -p no:cacheprovider ) || echo "tests exited with $?"
+fi
 
 echo "== wavefunctions"
 WFX=$OUT.wfx.txt
@@ -52,7 +55,7 @@ done < $LIST
 wc -l $WFX
 
 echo "== benchmark"
-python $CODE/scripts/perf/gpu_kernel_bench.py --device cuda --list $WFX --atoms ${ATOMS:-3} --out $OUT.jsonl
+python $CODE/scripts/perf/gpu_kernel_bench.py --device cuda --list $WFX --atoms ${ATOMS:-3} --out $OUT.jsonl ${BENCH:-}
 
 if [ -n "${SWEEP:-}" ]; then
   N=$(wc -l < $WFX)

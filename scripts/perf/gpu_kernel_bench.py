@@ -87,6 +87,7 @@ def main():
     p.add_argument("--list", required=True, help="one orca.wfx path per line")
     p.add_argument("--atoms", type=int, default=3, help="atom grids per wavefunction, evenly spaced")
     p.add_argument("--mbis", type=int, default=5, help="timed MBIS map evaluations per wavefunction (0: skip)")
+    p.add_argument("--passes", default="density,elf,hessian", help="grid passes to run, comma separated (may be empty)")
     p.add_argument("--block_elements", type=int, default=None, help="gpu_kernels.BLOCK_ELEMENTS")
     p.add_argument("--block_max", type=int, default=None, help="gpu_kernels.BLOCK_MAX")
     p.add_argument("--chunk_pairs", type=int, default=None, help="gpu_kernels.MBIS_CHUNK_PAIRS")
@@ -112,6 +113,7 @@ def main():
         "elf": lambda pts, wfx, basis, cols: qe.density_derivatives(pts, wfx, basis, elf_only=True, phi2=cols),
         "hessian": lambda pts, wfx, basis, cols: qe.density_derivatives(pts, wfx, basis),
     }
+    passes = {k: v for k, v in passes.items() if k in args.passes.split(",")}
     grid, _ = ce.multiwfn_atom_grid(75, 434, 10.0)
     print("job | atoms | primitives | occupied MOs | pass | numba s | device s | ratio | primitives % | "
           "to host % | peak device GB | largest relative difference | note")
