@@ -29,6 +29,7 @@ from qtaim_gen.source.core.charge_engine import (
     _morton_order,
     _primitive_block_derivs,
     ecp_atoms_without_edf,  # noqa: F401 (re-exported; callers import it from here)
+    gpu_device,
     limit_blas_threads,
     mwfn_proatom_tables,
 )
@@ -134,6 +135,11 @@ def density_derivatives(pts, wfx, basis, block=DERIV_BLOCK, hessian=True, elf_on
     steps and bond paths need nothing else."""
     pts = np.ascontiguousarray(pts, dtype=float)
     n = len(pts)
+    device = gpu_device(n)
+    if device:
+        from qtaim_gen.source.core import gpu_kernels
+
+        return gpu_kernels.density_derivatives(pts, wfx, basis, hessian, elf_only, phi2, cts, extras, device)
     coords = wfx["coords"]
     ct, occ = basis["ct"], basis["occ"]
     dspin = basis["occ_a"] - basis["occ_b"]

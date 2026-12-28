@@ -2185,6 +2185,7 @@ def _run_surface_engine(
 
     import numba
     from qtaim_gen.source.core import surface_engine
+    from qtaim_gen.source.core.charge_engine import gpu_meta
 
     _drop_engine_records(folder, ["surface_engine"] + (["other_esp"] if "other_esp" in todo else []), todo)
     numba.set_num_threads(max(1, min(n_threads, numba.config.NUMBA_NUM_THREADS)))
@@ -2241,6 +2242,7 @@ def _run_surface_engine(
     else:
         failures.pop("other_esp", None)
     provenance.record_engine(folder, "surface_engine", {
+        **gpu_meta(),
         "failures": failures,
         "surfaces": {**(prev.get("surfaces") or {}), **{r: m for r, (_, m) in results.items() if m}}})
     logger.info(

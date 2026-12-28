@@ -288,6 +288,28 @@ def _morton_order(pts, cell=1.0):
     return np.argsort(_morton_key(q), kind="stable")
 
 
+GPU_MIN_POINTS = 2048  # calls on fewer points stay on the numba route (per-call device overhead)
+
+
+def gpu_device(npts):
+    """The torch device orbital_values and density_derivatives use for a call on npts points
+    (core/gpu_kernels.py, roundoff-level against the numba route), None for the numba route:
+    the environment variable QTAIM_GEN_DEVICE (e.g. cuda), which the runner sets per worker."""
+    device = os.environ.get("QTAIM_GEN_DEVICE")
+    return device if device and npts >= GPU_MIN_POINTS else None
+
+
+def gpu_meta():
+    """{"device": ...} for an engine's metadata when its large calls ran on a torch device,
+    {} on the numba route (which keeps the metadata it always had)."""
+    device = gpu_device(GPU_MIN_POINTS)
+    if not device:
+        return {}
+    from qtaim_gen.source.core import gpu_kernels
+
+    return {"device": gpu_kernels.device_info(device)}
+
+
 def orbital_values(pts, coords, basis, block=512, cts=()):
     """Occupied MO values at every point. Points are taken in spatially compact
     blocks; per block only primitive groups whose exp-cutoff sphere reaches the
@@ -299,6 +321,11 @@ def orbital_values(pts, coords, basis, block=512, cts=()):
     order, e.g. another orbital set of the same wavefunction), multiplied with the same
     primitive values; then the return value is [values, values for each of cts]."""
     pts = np.asarray(pts, dtype=float)
+    device = gpu_device(len(pts))
+    if device:
+        from qtaim_gen.source.core import gpu_kernels
+
+        return gpu_kernels.orbital_values(pts, coords, basis, cts, device)
     ct = basis["ct"]
     out = np.empty((len(pts), ct.shape[1]))
     extra = [np.empty((len(pts), c.shape[1])) for c in cts]
@@ -2086,6 +2113,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
 
     out["_meta"] = {
         "engine": "charge_engine_worker",
+        **gpu_meta(),
         "grid": {"nrad": nrad, "nang": nang, "radcut": radcut, "points_per_atom": int(len(grid_wts)),
                  "bond_nrad": bond_nrad, "bond_nang": bond_nang, "lbo_nrad": LBO_NRAD, "lbo_nang": LBO_NANG},
         # IBSI on the main grid: pairs up to IBSI_PRINT_DIST Angstrom, H2 reference value used
