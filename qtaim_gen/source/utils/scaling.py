@@ -113,8 +113,17 @@ def fit_scalers_on_lmdbs(
             f"mismatch, not a skippable error."
         )
 
+    if total_fit == 0:
+        raise RuntimeError(
+            f"Cannot fit scalers: 0 graphs found across train LMDB(s) {train_lmdb_paths}."
+        )
+
     feature_scaler.finalize()
     label_scaler.finalize()
+    from qtaim_gen.source.core.converter import _validate_and_log_scaler
+
+    _validate_and_log_scaler(feature_scaler, "feature")
+    _validate_and_log_scaler(label_scaler, "label")
     print(f"Scalers fitted on {total_fit} train graphs")
     return feature_scaler, label_scaler
 
@@ -144,6 +153,11 @@ def apply_scalers_to_lmdb_inplace(
     Returns:
         Count of scaled graphs.
     """
+    from qtaim_gen.source.core.converter import _validate_and_log_scaler
+
+    _validate_and_log_scaler(feature_scaler, "feature")
+    _validate_and_log_scaler(label_scaler, "label")
+
     tmp_path = lmdb_path + ".scaling.tmp"
     # Clean any stale temp from a prior crash.
     for p in (tmp_path, tmp_path + "-lock"):
@@ -171,44 +185,52 @@ def apply_scalers_to_lmdb_inplace(
                 wtxn.put(k, v)
         buf.clear()
 
-    # src and dst are separate envs, so holding the source read cursor open
-    # while writing dst in batches is safe (no same-env read/write conflict).
-    with src.begin(write=False) as rtxn:
-        total_entries = rtxn.stat()["entries"]
-        progress = tqdm(
-            rtxn.cursor(), total=total_entries,
-            desc=os.path.basename(lmdb_path), unit="graph",
-        )
-        for key_bytes, value_bytes in progress:
-            if _is_metadata(key_bytes, skip_keys):
-                meta.append((key_bytes, value_bytes))
-                continue
-            graph = _deserialize_graph(value_bytes)
-            scaled = feature_scaler([graph])
-            label_scaler(scaled)
-            buf.append((
-                key_bytes,
-                pickle.dumps(
-                    {"molecule_graph": serialize_graph(scaled[0], ret=True)},
-                    protocol=-1,
-                ),
-            ))
-            scaled_count += 1
-            if len(buf) >= batch_size:
-                _flush()
-        _flush()
+    try:
+        # src and dst are separate envs, so holding the source read cursor open
+        # while writing dst in batches is safe (no same-env read/write conflict).
+        with src.begin(write=False) as rtxn:
+            total_entries = rtxn.stat()["entries"]
+            progress = tqdm(
+                rtxn.cursor(), total=total_entries,
+                desc=os.path.basename(lmdb_path), unit="graph",
+            )
+            for key_bytes, value_bytes in progress:
+                if _is_metadata(key_bytes, skip_keys):
+                    meta.append((key_bytes, value_bytes))
+                    continue
+                graph = _deserialize_graph(value_bytes)
+                scaled = feature_scaler([graph])
+                label_scaler(scaled)
+                buf.append((
+                    key_bytes,
+                    pickle.dumps(
+                        {"molecule_graph": serialize_graph(scaled[0], ret=True)},
+                        protocol=-1,
+                    ),
+                ))
+                scaled_count += 1
+                if len(buf) >= batch_size:
+                    _flush()
+            _flush()
 
-    # Copy metadata through, then mark scaled (override any copied scaled flag).
-    with dst.begin(write=True) as wtxn:
-        for k, v in meta:
-            if k == b"scaled":
-                continue
-            wtxn.put(k, v)
-        wtxn.put(b"scaled", pickle.dumps(True, protocol=-1))
+        # Copy metadata through, then mark scaled (override any copied scaled flag).
+        with dst.begin(write=True) as wtxn:
+            for k, v in meta:
+                if k == b"scaled":
+                    continue
+                wtxn.put(k, v)
+            wtxn.put(b"scaled", pickle.dumps(True, protocol=-1))
 
-    dst.sync()
-    dst.close()
-    src.close()
+        dst.sync()
+        dst.close()
+        src.close()
+    except Exception:
+        dst.close()
+        src.close()
+        for p in (tmp_path, tmp_path + "-lock"):
+            if os.path.exists(p):
+                os.remove(p)
+        raise
 
     os.replace(tmp_path, lmdb_path)
     stale_lock = tmp_path + "-lock"

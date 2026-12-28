@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**", "perf/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: qtaim_generator
+          environment-file: environment.yml
+
+      - name: Install package (non-editable) and dev tools
+        run: |
+          pip install --no-deps .
+          pip install ruff
+
+      - name: Verify installed wheel layout and package data
+        run: |
+          cd /tmp
+          python -c "
+          import importlib, os, qtaim_gen
+          pkg_file = os.path.abspath(qtaim_gen.__file__)
+          assert 'site-packages' in pkg_file, f'Imported from checkout instead of site-packages: {pkg_file}'
+          for mod in (
+              'qtaim_gen',
+              'qtaim_gen.source.core',
+              'qtaim_gen.source.data',
+              'qtaim_gen.source.utils',
+              'qtaim_gen.source.scripts',
+              'qtaim_gen.source.scripts.helpers',
+              'qtaim_gen.source.analysis',
+          ):
+              importlib.import_module(mod)
+          pkg_root = os.path.dirname(pkg_file)
+          for rel in (
+              os.path.join('source', 'data', 'settings.ini'),
+              os.path.join('source', 'data', 'chargemol_refs.npz'),
+          ):
+              target = os.path.join(pkg_root, rel)
+              assert os.path.isfile(target), f'Missing installed package data: {target}'
+          "
+
+      - name: Check critical syntax and undefined names
+        run: ruff check --select E9,F63,F7,F82 qtaim_gen tests
+
+      - name: Run unit tests (without optional qtaim_embed / parsl)
+        run: |
+          pytest -q \
+            --ignore=tests/test_add_pos_z.py \
+            --ignore=tests/test_converter_configs.py \
+            --ignore=tests/test_general_converter_filters.py \
+            --ignore=tests/test_key_normalization.py \
+            --ignore=tests/test_lmdb.py \
+            --ignore=tests/test_lmdb_indexing.py \
+            --ignore=tests/test_patch_global_charge_spin.py \
+            --ignore=tests/test_restart_existing_keys.py \
+            --ignore=tests/test_scale_graphs.py \
+            --ignore=tests/test_scaler_merge.py \
+            --ignore=tests/test_sharded_converter.py \
+            --ignore=tests/test_poincare_hopf.py \
+            --ignore=tests/test_wavefunction.py \
+            --ignore=tests/test_recheck_allalpha_qtaim.py \
+            --ignore=tests/test_recheck_cp_labels.py

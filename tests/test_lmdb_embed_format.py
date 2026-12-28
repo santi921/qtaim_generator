@@ -133,6 +133,7 @@ class TestBaseConverterEmbedFormat:
             "length", "scaled", "scaler_finalized", "processed_source_keys",
             "feature_names", "feature_size", "target_dict", "element_set",
             "allowed_ring_size", "allowed_charges", "allowed_spins",
+            "extra_dataset_info",
         }
 
         with env.begin() as txn:
@@ -175,6 +176,7 @@ class TestGeneralConverterEmbedFormat:
             "length", "scaled", "scaler_finalized", "processed_source_keys",
             "feature_names", "feature_size", "target_dict", "element_set",
             "allowed_ring_size", "allowed_charges", "allowed_spins",
+            "extra_dataset_info",
         }
         with env.begin() as txn:
             feature_size = pickle.loads(txn.get(b"feature_size"))

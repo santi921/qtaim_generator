@@ -22,12 +22,6 @@ from qtaim_gen.source.utils.multi_vertical import (
     plan_phase,
     validate_schema_compatibility,
 )
-from qtaim_gen.source.scripts.helpers.multi_vertical_merge import (
-    build_phase,
-    scale_phase,
-    _build_shard_job,
-    _lmdb_is_scaled,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +211,60 @@ class TestSchemaCompatibility:
     def test_single_vertical_always_passes(self):
         configs = {"a": {"keys_data": {"atom": ["x"]}}}
         validate_schema_compatibility(configs)  # should not raise
+
+    def test_mismatched_orca_filter(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "orca_filter": ["homo_eh"]},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "orca_filter": ["lumo_eh"]},
+        }
+        with pytest.raises(ValueError, match="orca_filter"):
+            validate_schema_compatibility(configs)
+
+    def test_mismatched_fill_missing_schemes(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "fill_missing_schemes": True},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="fill_missing_schemes"):
+            validate_schema_compatibility(configs)
+
+    def test_mismatched_charge_dipole_global(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "charge_dipole_global": False},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="charge_dipole_global"):
+            validate_schema_compatibility(configs)
+
+    def test_mismatched_bond_cutoff_and_definition(self):
+        configs_cutoff = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_cutoff": 0.3},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_cutoff": 0.5},
+        }
+        with pytest.raises(ValueError, match="bond_cutoff"):
+            validate_schema_compatibility(configs_cutoff)
+
+        configs_def = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_list_definition": "ibsi"},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="bond_list_definition"):
+            validate_schema_compatibility(configs_def)
+
+    def test_mismatched_effective_data_inputs_and_allowed_charges(self):
+        configs_inputs = {
+            "a": {"lmdb_locations": {"geom_lmdb": "g", "charge_lmdb": "c"}, "keys_data": {}, "keys_target": {}},
+            "b": {"lmdb_locations": {"geom_lmdb": "g"}, "keys_data": {}, "keys_target": {}},
+        }
+        with pytest.raises(ValueError, match="data_inputs"):
+            validate_schema_compatibility(configs_inputs)
+
+        configs_charges = {
+            "a": {"keys_data": {}, "keys_target": {}, "allowed_charges": [-1, 0, 1]},
+            "b": {"keys_data": {}, "keys_target": {}, "allowed_charges": None},
+        }
+        with pytest.raises(ValueError, match="allowed_charges"):
+            validate_schema_compatibility(configs_charges)
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +536,25 @@ class TestPlanPhase:
         assert "C" in plan.global_element_set
         assert "O" in plan.global_element_set
 
+    def test_plan_phase_random_split_partitions_identical_formulas(self, tmp_path):
+        """P2-BUG-01 regression: split_method='random' partitions keys randomly, not by formula."""
+        lmdb_path = str(tmp_path / "same_formula_geom.lmdb")
+        _create_structure_lmdb(lmdb_path, {f"k{i}": "H2 O1" for i in range(10)})
+        cfg_path = _create_converter_config(tmp_path, "v1", lmdb_path)
+
+        config = MultiVerticalPipelineConfig(
+            output_dir=str(tmp_path / "output_random"),
+            verticals=(VerticalConfig(name="v1", converter_config=cfg_path),),
+            split_config=SplitConfig(method="random", ratios=(0.8, 0.1, 0.1), seed=42),
+        )
+        plan = plan_phase(config)
+
+        # Composition splitting would place all 10 H2O keys in one split;
+        # random splitting distributes 8 / 1 / 1.
+        assert len(plan.assignment["v1"]["train"]) == 8
+        assert len(plan.assignment["v1"]["val"]) == 1
+        assert len(plan.assignment["v1"]["test"]) == 1
+
 
 # ---------------------------------------------------------------------------
 # Build / Scale phases (integration with real converter-built graphs)
@@ -530,6 +597,7 @@ def _fixture_element_set():
 
 def _base_graph_lmdb(out_dir: str, name: str, include_keys=None) -> str:
     """Build a real graph LMDB via BaseConverter (skip_scaling=True)."""
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.core.converter import BaseConverter
     os.makedirs(out_dir, exist_ok=True)
     cfg = {
@@ -577,6 +645,7 @@ _SKIP = {"length", "scaled", "split_name", "scaler_finalized"}
 
 def test_fit_scalers_raises_on_corrupt_graph(tmp_path):
     """fit no longer swallows load errors (the bug that masked the no-op)."""
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.utils.scaling import fit_scalers_on_lmdbs
     bad = str(tmp_path / "bad.lmdb")
     env = lmdb.open(bad, subdir=False, map_size=10 * 1024 * 1024)
@@ -592,6 +661,8 @@ def test_fit_scalers_raises_on_corrupt_graph(tmp_path):
 @requires_fixtures
 def test_fit_and_apply_scale_real_graphs(tmp_path):
     """Scaler actually fits and scales real graphs (catches the silent no-op)."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _lmdb_is_scaled
     from qtaim_gen.source.utils.scaling import (
         fit_scalers_on_lmdbs,
         apply_scalers_to_lmdb_inplace,
@@ -623,6 +694,7 @@ def test_fit_and_apply_scale_real_graphs(tmp_path):
 @requires_fixtures
 def test_apply_scalers_batched_multiple_batches(tmp_path):
     """Batched streaming apply handles >1 batch + final flush without dropping graphs."""
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.utils.scaling import (
         fit_scalers_on_lmdbs,
         apply_scalers_to_lmdb_inplace,
@@ -640,6 +712,8 @@ def test_apply_scalers_batched_multiple_batches(tmp_path):
 @requires_fixtures
 def test_apply_recovers_from_stale_temp(tmp_path):
     """A leftover .scaling.tmp from a prior crash is cleaned, source intact."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _lmdb_is_scaled
     from qtaim_gen.source.utils.scaling import (
         fit_scalers_on_lmdbs,
         apply_scalers_to_lmdb_inplace,
@@ -660,6 +734,8 @@ def test_apply_recovers_from_stale_temp(tmp_path):
 @requires_fixtures
 def test_build_shard_job_sharded_equivalence(tmp_path):
     """Sharded build covers the same graphs as an unsharded build (in-process)."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _build_shard_job
     cfg = _general_converter_config()
     elems = _fixture_element_set()
 
@@ -682,6 +758,12 @@ def test_build_shard_job_sharded_equivalence(tmp_path):
 @requires_fixtures
 def test_build_scale_pipeline_end_to_end(tmp_path):
     """build_phase -> scale_phase -> trainer load, plus resume no-ops."""
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import (
+        build_phase,
+        scale_phase,
+        _lmdb_is_scaled,
+    )
     cfg = _general_converter_config()
     elems = _fixture_element_set()
     out_dir = str(tmp_path / "out")
@@ -730,3 +812,103 @@ def test_build_scale_pipeline_end_to_end(tmp_path):
     output_paths2 = build_phase(plan, config)
     scale_phase(output_paths2, config)
     assert len(LMDBMoleculeDataset({"src": train_dir})) == 2
+
+
+def test_lmdb_is_complete_rejects_empty_and_truncated_shards(tmp_path):
+    """_lmdb_is_complete requires target_dict and length > 0."""
+    from qtaim_gen.source.scripts.helpers.multi_vertical_merge import _lmdb_is_complete
+
+    # 1. Truncated mid-build shard: has graph, length=1, processed_source_keys, no target_dict
+    truncated = str(tmp_path / "truncated.lmdb")
+    env = lmdb.open(truncated, subdir=False, map_size=10 * 1024 * 1024)
+    with env.begin(write=True) as txn:
+        txn.put(b"0", pickle.dumps({"molecule_graph": b"partial"}, protocol=-1))
+        txn.put(b"length", pickle.dumps(1, protocol=-1))
+        txn.put(b"processed_source_keys", pickle.dumps({"orca5"}, protocol=-1))
+    env.sync()
+    env.close()
+    assert _lmdb_is_complete(truncated) is False
+
+    # 2. Zero-graph shard with full metadata: length=0 + target_dict present
+    zero_len = str(tmp_path / "zero.lmdb")
+    env = lmdb.open(zero_len, subdir=False, map_size=10 * 1024 * 1024)
+    with env.begin(write=True) as txn:
+        txn.put(b"length", pickle.dumps(0, protocol=-1))
+        txn.put(b"scaled", pickle.dumps(False, protocol=-1))
+        txn.put(b"target_dict", pickle.dumps({"atom": [], "bond": [], "global": ["n_atoms"]}, protocol=-1))
+        txn.put(b"feature_names", pickle.dumps({"atom": [], "bond": [], "global": []}, protocol=-1))
+    env.sync()
+    env.close()
+    assert _lmdb_is_complete(zero_len) is False
+
+    # 3. Finished shard: target_dict present and length > 0
+    finished = str(tmp_path / "finished.lmdb")
+    env = lmdb.open(finished, subdir=False, map_size=10 * 1024 * 1024)
+    with env.begin(write=True) as txn:
+        txn.put(b"0", pickle.dumps({"molecule_graph": b"ok"}, protocol=-1))
+        txn.put(b"length", pickle.dumps(1, protocol=-1))
+        txn.put(b"target_dict", pickle.dumps({"atom": [], "bond": [], "global": ["n_atoms"]}, protocol=-1))
+    env.sync()
+    env.close()
+    assert _lmdb_is_complete(finished) is True
+
+
+@requires_fixtures
+def test_build_phase_rebuilds_truncated_shard_and_skips_finished(tmp_path, monkeypatch):
+    """Truncated batch-committed shard is rebuilt on resume; finished shard is skipped."""
+    pytest.importorskip("qtaim_embed")
+    import qtaim_gen.source.scripts.helpers.multi_vertical_merge as mvm
+
+    cfg = _general_converter_config()
+    elems = _fixture_element_set()
+    out_dir = str(tmp_path / "out_resume")
+    assigned_train = _FIXTURE_KEYS[:3]
+    assigned_val = _FIXTURE_KEYS[3:4]
+
+    # Seed val/shard_0.lmdb as a genuinely finished shard (1 key)
+    val_dir = os.path.join(out_dir, "va", "val")
+    mvm._build_shard_job("va", "val", 0, assigned_val, cfg, val_dir, elems)
+    assert mvm._lmdb_is_complete(os.path.join(val_dir, "shard_0.lmdb")) is True
+
+    # Seed train/shard_0.lmdb as a mid-build crashed shard: build 1 graph, then strip target_dict
+    train_dir = os.path.join(out_dir, "va", "train")
+    mvm._build_shard_job("va", "train", 0, assigned_train[:1], cfg, train_dir, elems)
+    train_shard = os.path.join(train_dir, "shard_0.lmdb")
+    env = lmdb.open(train_shard, subdir=False, map_size=50 * 1024 * 1024)
+    with env.begin(write=True) as txn:
+        assert txn.delete(b"target_dict") is True
+        assert txn.get(b"length") is not None
+        assert txn.get(b"processed_source_keys") is not None
+    env.sync()
+    env.close()
+    assert mvm._lmdb_is_complete(train_shard) is False
+
+    plan = SplitPlan(
+        assignment={"va": {"train": assigned_train, "val": assigned_val, "test": []}},
+        global_element_set=elems,
+        converter_configs={"va": cfg},
+        summary={},
+    )
+    config = MultiVerticalPipelineConfig(
+        output_dir=out_dir,
+        verticals=(VerticalConfig(name="va", converter_config="unused"),),
+        split_config=SplitConfig(method="composition", ratios=(0.8, 0.1, 0.1)),
+        n_shards_per_split=1,
+        build_max_workers=1,
+    )
+
+    output_paths = mvm.build_phase(plan, config)
+    assert mvm._lmdb_is_complete(train_shard) is True
+    assert _count_graphs(train_shard) == len(assigned_train)
+    env = lmdb.open(train_shard, subdir=False, readonly=True, lock=False)
+    with env.begin() as txn:
+        assert pickle.loads(txn.get(b"processed_source_keys")) == set(assigned_train)
+    env.close()
+
+    # Now both train and val are complete; a subsequent build_phase submits 0 jobs
+    def _unexpected_submit(*args, **kwargs):
+        raise AssertionError("Finished shards should have been skipped")
+
+    monkeypatch.setattr(mvm, "ProcessPoolExecutor", _unexpected_submit)
+    mvm.build_phase(plan, config)
+    assert output_paths["va"]["train"] == train_dir

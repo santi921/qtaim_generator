@@ -130,7 +130,7 @@ def gather_impute(root, full_descriptors=False):
     impute_dict = {}
     impute_init = False
 
-    subfolders = [f.path for f in os.scandir(root) if f.is_dir()]
+    subfolders = sorted(f.path for f in os.scandir(root) if f.is_dir())
     for i in subfolders:
         for j in json_list:
             if not os.path.exists(f"{i}/{j}.json"):
@@ -306,7 +306,7 @@ def get_data(root, full_descriptors=False, root_folder_tf=True):
     ret_dict_full = {}
 
     if root_folder_tf:
-        subfolders = [f.path for f in os.scandir(root) if f.is_dir()]
+        subfolders = sorted(f.path for f in os.scandir(root) if f.is_dir())
         for i in subfolders:
 
             json_dict = gather_dicts(json_list, i)

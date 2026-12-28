@@ -16,7 +16,33 @@ import lmdb
 
 
 SPLIT_NAMES = ("train", "val", "test")
-METADATA_KEYS = {"length", "scaled", "split_name"}
+METADATA_KEYS = {
+    "length",
+    "length_chunk",
+    "scaled",
+    "scaler_finalized",
+    "processed_source_keys",
+    "feature_names",
+    "feature_size",
+    "target_dict",
+    "element_set",
+    "allowed_ring_size",
+    "allowed_charges",
+    "allowed_spins",
+    "extra_dataset_info",
+    "log_scale_features",
+    "split_name",
+}
+_SCHEMA_META_KEYS = (
+    b"feature_names",
+    b"feature_size",
+    b"target_dict",
+    b"element_set",
+    b"allowed_ring_size",
+    b"allowed_charges",
+    b"allowed_spins",
+    b"extra_dataset_info",
+)
 
 
 @dataclass(frozen=True)
@@ -86,14 +112,9 @@ def partition_keys_by_composition(
     formula_map: dict[str, str],
     config: SplitConfig,
 ) -> dict[str, list[str]]:
-    """Partition keys by molecular formula — all molecules with the same
+    """Partition keys by molecular formula - all molecules with the same
     formula land in the same split.
-
-    Uses deterministic hash-based assignment: each unique formula is hashed
-    with the seed to produce a float in [0, 1), which is mapped to a split
-    via cumulative ratio thresholds.
     """
-    # Group keys by formula
     formula_to_keys: dict[str, list[str]] = {}
     missing_formulas = []
     for key in keys:
@@ -106,51 +127,96 @@ def partition_keys_by_composition(
     if missing_formulas:
         print(f"Warning: {len(missing_formulas)} keys missing from formula_map, assigning to train")
 
-    # Assign each formula to a split via hash
     result: dict[str, list[str]] = {name: [] for name in SPLIT_NAMES}
     for formula, formula_keys in formula_to_keys.items():
         split = assign_formula_to_split(formula, config.ratios, config.seed)
         result[split].extend(formula_keys)
 
-    # Assign missing-formula keys to train
     result["train"].extend(missing_formulas)
-
     return result
 
 
 def build_formula_map_from_structure_lmdb(
     structure_lmdb_path: str,
 ) -> dict[str, str]:
-    """Read a structure LMDB and return {key: molecular_formula} mapping.
+    """Read a structure LMDB (single file or directory of shard LMDBs) and return {key: molecular_formula}."""
+    from glob import glob
 
-    Extracts formula from the pymatgen MoleculeGraph stored in each entry.
-    """
-    env = lmdb.open(
-        structure_lmdb_path,
-        subdir=False,
-        readonly=True,
-        lock=False,
-        readahead=True,
-        meminit=False,
-    )
+    if os.path.isdir(structure_lmdb_path):
+        lmdb_files = sorted(glob(os.path.join(structure_lmdb_path, "*geom*.lmdb")))
+        if not lmdb_files:
+            lmdb_files = sorted(glob(os.path.join(structure_lmdb_path, "*.lmdb")))
+        if not lmdb_files:
+            raise FileNotFoundError(
+                f"No structure LMDB files found in directory: {structure_lmdb_path}"
+            )
+    else:
+        lmdb_files = [structure_lmdb_path]
 
     formula_map = {}
-    with env.begin(write=False) as txn:
-        cursor = txn.cursor()
-        for key_bytes, value_bytes in cursor:
-            key_str = key_bytes.decode("ascii")
-            if key_str in METADATA_KEYS or key_str in ("length", "scaled"):
-                continue
-            try:
-                value = pickle.loads(value_bytes)
-                mol_graph = value["molecule_graph"]
-                formula = mol_graph.molecule.composition.formula.replace(" ", "")
-                formula_map[key_str] = formula
-            except Exception as e:
-                print(f"Warning: could not extract formula for key '{key_str}': {e}")
+    for path in lmdb_files:
+        env = lmdb.open(
+            path,
+            subdir=False,
+            readonly=True,
+            lock=False,
+            readahead=True,
+            meminit=False,
+        )
+        try:
+            with env.begin(write=False) as txn:
+                for key_bytes, value_bytes in txn.cursor():
+                    key_str = key_bytes.decode("ascii")
+                    if key_str in METADATA_KEYS:
+                        continue
+                    try:
+                        value = pickle.loads(value_bytes)
+                        mol_graph = value["molecule_graph"]
+                        formula = mol_graph.molecule.composition.formula.replace(" ", "")
+                        formula_map[key_str] = formula
+                    except Exception as e:
+                        print(f"Warning: could not extract formula for key '{key_str}': {e}")
+        finally:
+            env.close()
 
-    env.close()
     return formula_map
+
+
+def _clean_source_id(key_str: str) -> str:
+    if "'" in key_str:
+        return key_str.split("'")[1]
+    if '"' in key_str:
+        return key_str.split('"')[1]
+    return key_str
+
+
+def _resolve_formula_for_graph_key(
+    key_str: str,
+    value_bytes: bytes,
+    formula_map: dict[str, str],
+    cleaned_formula_map: dict[str, str],
+) -> tuple[str | None, str | None]:
+    """Resolve a graph LMDB key (either named or Converter integer index) to (formula, mol_name)."""
+    if key_str in formula_map:
+        return formula_map[key_str], key_str
+
+    try:
+        from qtaim_embed.data.lmdb import load_graph_from_serialized
+
+        raw = pickle.loads(value_bytes)
+        if isinstance(raw, dict) and "molecule_graph" in raw:
+            g = load_graph_from_serialized(raw["molecule_graph"])
+            for attr in ("mol_name", "id"):
+                val = getattr(g, attr, None)
+                if val is not None:
+                    sval = str(val)
+                    if sval in formula_map:
+                        return formula_map[sval], sval
+                    if sval in cleaned_formula_map:
+                        return cleaned_formula_map[sval], sval
+    except Exception:
+        pass
+    return None, None
 
 
 def partition_lmdb_into_splits(
@@ -162,20 +228,14 @@ def partition_lmdb_into_splits(
 ) -> dict[str, str]:
     """Split a graph LMDB into train/val/test LMDB files.
 
-    Args:
-        src_path: Path to the source (intermediate) graph LMDB file.
-        out_dir: Directory to write split LMDB files.
-        base_name: Base name for output files (e.g. "general_graphs").
-        config: SplitConfig with method, ratios, and seed.
-        formula_map: Required when config.method == "composition".
-
-    Returns:
-        Dict mapping split names to their LMDB file paths.
+    Preserves converter schema metadata across every split, resolves integer
+    converter keys to source molecule keys for composition splitting, and
+    renumbers converter integer keys contiguously (`0..count-1`) per split so
+    `LMDBMoleculeDataset` can index each split directly.
     """
     if config.method == "composition" and formula_map is None:
         raise ValueError("formula_map is required for composition-based splitting")
 
-    # Read all non-metadata keys from source LMDB
     env_src = lmdb.open(
         src_path,
         subdir=False,
@@ -185,38 +245,58 @@ def partition_lmdb_into_splits(
         meminit=False,
     )
 
-    skip_keys = {"length", "scaled", "split_name", "scaler_finalized"}
     all_keys = []
+    schema_meta: dict[bytes, bytes] = {}
+    resolved_formula_map: dict[str, str] = {}
+    resolved_source_key: dict[str, str] = {}
+    cleaned_formula_map = (
+        {_clean_source_id(k): v for k, v in formula_map.items()}
+        if formula_map is not None
+        else {}
+    )
+
     with env_src.begin(write=False) as txn:
+        for mk in _SCHEMA_META_KEYS:
+            mv = txn.get(mk)
+            if mv is not None:
+                schema_meta[mk] = mv
+
         cursor = txn.cursor()
-        for key_bytes, _ in cursor:
+        for key_bytes, val_bytes in cursor:
             key_str = key_bytes.decode("ascii")
-            if key_str not in skip_keys:
-                all_keys.append(key_str)
+            if key_str in METADATA_KEYS:
+                continue
+            all_keys.append(key_str)
+            if config.method == "composition" and formula_map is not None:
+                f_str, src_name = _resolve_formula_for_graph_key(
+                    key_str, val_bytes, formula_map, cleaned_formula_map
+                )
+                if f_str is not None:
+                    resolved_formula_map[key_str] = f_str
+                if src_name is not None:
+                    resolved_source_key[key_str] = src_name
 
     print(f"Total keys to split: {len(all_keys)}")
 
-    # Partition keys
     if config.method == "random":
         partitions = partition_keys_random(all_keys, config)
     else:
-        partitions = partition_keys_by_composition(all_keys, formula_map, config)
+        partitions = partition_keys_by_composition(all_keys, resolved_formula_map, config)
 
-    # Print split sizes
     for name in SPLIT_NAMES:
         count = len(partitions[name])
         pct = count / len(all_keys) * 100 if all_keys else 0
         print(f"  {name}: {count} ({pct:.1f}%)")
 
-    # Write each split LMDB
+    renumber_int_keys = bool(all_keys) and all(k.isdigit() for k in all_keys)
+
     split_paths = {}
     for split_name in SPLIT_NAMES:
-        split_keys = set(partitions[split_name])
-        if not split_keys:
+        split_key_list = partitions[split_name]
+        if not split_key_list:
             continue
 
         split_file = os.path.join(out_dir, f"{base_name}_{split_name}.lmdb")
-        # Remove existing file to avoid stale data
         if os.path.exists(split_file):
             os.remove(split_file)
         lock_file = split_file + "-lock"
@@ -232,20 +312,35 @@ def partition_lmdb_into_splits(
         )
 
         count = 0
+        split_psk: set[str] = set()
+
         with env_src.begin(write=False) as txn_in:
             with env_out.begin(write=True) as txn_out:
-                cursor = txn_in.cursor()
-                for key_bytes, value_bytes in cursor:
-                    key_str = key_bytes.decode("ascii")
-                    if key_str in split_keys:
-                        txn_out.put(key_bytes, value_bytes)
+                if renumber_int_keys:
+                    ordered_keys = sorted(split_key_list, key=int)
+                    for old_k in ordered_keys:
+                        val_bytes = txn_in.get(old_k.encode("ascii"))
+                        if val_bytes is None:
+                            continue
+                        txn_out.put(f"{count}".encode("ascii"), val_bytes)
+                        if old_k in resolved_source_key:
+                            split_psk.add(resolved_source_key[old_k])
                         count += 1
+                else:
+                    split_keys_set = set(split_key_list)
+                    for key_bytes, value_bytes in txn_in.cursor():
+                        key_str = key_bytes.decode("ascii")
+                        if key_str in split_keys_set:
+                            txn_out.put(key_bytes, value_bytes)
+                            count += 1
 
-        # Write metadata
-        with env_out.begin(write=True) as txn:
-            txn.put(b"length", pickle.dumps(count, protocol=-1))
-            txn.put(b"scaled", pickle.dumps(False, protocol=-1))
-            txn.put(b"split_name", pickle.dumps(split_name, protocol=-1))
+                for mk, mv in schema_meta.items():
+                    txn_out.put(mk, mv)
+                if split_psk:
+                    txn_out.put(b"processed_source_keys", pickle.dumps(split_psk, protocol=-1))
+                txn_out.put(b"length", pickle.dumps(count, protocol=-1))
+                txn_out.put(b"scaled", pickle.dumps(False, protocol=-1))
+                txn_out.put(b"split_name", pickle.dumps(split_name, protocol=-1))
 
         env_out.sync()
         env_out.close()

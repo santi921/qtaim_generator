@@ -12,16 +12,17 @@ training-compatible with qtaim_embed.
 """
 
 import pytest
-import torch
 from pathlib import Path
 
 try:
+    import torch
     from qtaim_gen.source.core.converter import BaseConverter
     from qtaim_embed.core.dataset import LMDBMoleculeDataset
     from qtaim_embed.data.dataloader import DataLoaderLMDB
     from qtaim_embed.data.lmdb import TransformMol
     DEPS_AVAILABLE = True
 except ImportError:
+    torch = None
     DEPS_AVAILABLE = False
 
 pytestmark = pytest.mark.skipif(

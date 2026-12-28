@@ -209,10 +209,10 @@ def test_merge():
     charge = []
     extra_val_dict = {}
 
-    # go through every folder in root and find in files in those folders
-    for folder in os.listdir(root_folder):
+    # go through every folder in root in deterministic sorted order
+    for folder in sorted(os.listdir(root_folder)):
         if os.path.isdir(root_folder + folder):
-            for file in os.listdir(root_folder + folder):
+            for file in sorted(os.listdir(root_folder + folder)):
                 if file.endswith(".in"):
                     inp_files.append(folder + "/" + file)
                     folder_list.append(folder)
@@ -251,9 +251,8 @@ def test_merge():
             bonds_rdkit = get_bonds_from_rdkit(root_folder + xyz_file)
         except:
             bonds_rdkit = []
-            [molecule_graph.add_edge(bond[0], bond[1]) for bond in bonds_rdkit]
 
-        molecule_graph = MoleculeGraph.with_empty_graph(molecule)
+        molecule_graph = MoleculeGraph.from_empty_graph(molecule)
         molecule_graphs.append(molecule_graph)
         molecules.append(molecule)
 
