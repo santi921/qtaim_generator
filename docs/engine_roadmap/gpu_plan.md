@@ -371,11 +371,36 @@ the scratch script `jac_proto.py` in `data/engine_test_2026-12/gpu_pilot/`):
   (0.002-0.006 s per call); largest relative difference 4.7e-16.
 - `gpu_kernel_bench.py` now also reports `mbis_objective` and `mbis_jacobian` rows (one call of
   `mbis_objective` and of `_mbis_jacobian_matrix` through the switch, second calls).
-- Pending: job 1 (64146354: the tests on CUDA, the map bench, `gpu_e2e_check.py` on the 121
-  jobs with H1 and H2 and the H0 split) was running when the NERSC certificate expired
-  (2026-12-29 09:36); its results are on NERSC scratch (`logs/g3c_job1_64146354.out`,
-  `out/64146354.jsonl`, `out/64146354.e2e.jsonl`). Job 2 (H3 on the device, the gate) is not
-  submitted.
+- Job 1 (NERSC 64146354, one A100-SXM4-40GB, code at 6de9855: H0, H1, H2; 1 h 21 min; records
+  `64146354.jsonl`, `64146354.e2e.jsonl`, `nersc_64146354.txt`):
+  - Tests on CUDA: 62 passed.
+  - Map bench, 12-job ladder: 134x one core from the summed times (138 in job 64109500), every
+    evaluation repeats bit for bit. First device call per job, which is the layout build and
+    its upload: 0.03-0.58 s (0.13-4.37 s before H1; 211 atoms 4.37 to 0.58 s).
+  - `gpu_e2e_check.py`, 121 jobs, full_set 1: 0 MBIS selection flips (117 default, 4
+    sigma_x1.5), no key or non-float differences; mbis charges as in job 64109500 (3 jobs
+    above 1e-8 e: 6.7e-9... 7.5e-8 e, and the G-D7 job at 3.1e-4 e); other keys within
+    1.9e-12 e; mbis_fuzzy_density within 2.2e-10 e.
+  - MBIS step on the device route, seconds summed per size class, job 64109500 in brackets.
+    "density", "Becke" and "fuzzy weights" are the H0 split of what was "rest" before:
+
+    | atoms | jobs | MBIS step | map | layout | Jacobian | objective | pair list | grid density | Becke | fuzzy weights | rest |
+    |---|---|---|---|---|---|---|---|---|---|---|---|
+    | 2-14 | 55 | 115 (114) | 72 (69) | 1 (3) | 15 (14) | 3 (4) | 1 (1) | 3 | 4 | 4 | 12 |
+    | 15-29 | 48 | 148 (167) | 49 (44) | 3 (14) | 34 (33) | 0 (16) | 5 (5) | 12 | 18 | 17 | 10 |
+    | 30-49 | 13 | 102 (116) | 27 (26) | 2 (10) | 38 (37) | 0 (11) | 3 (3) | 5 | 13 | 10 | 4 |
+    | 50-79 | 4 | 53 (71) | 3 (2) | 1 (10) | 16 (17) | 0 (9) | 3 (3) | 4 | 17 | 8 | 1 |
+    | 103 | 1 | 25 (34) | 1 (1) | 1 (5) | 4 (4) | 0 (4) | 2 (2) | 3 | 11 | 4 | 0 |
+    | all | 121 | 443 (504) | 151 (142) | 8 (42) | 107 (105) | 4 (44) | 14 (14) | 27 | 63 | 43 | 27 |
+
+  - Decisions from it: the Becke weights are the largest host item after the Jacobian (63 s,
+    11.3 of 25.3 s at 103 atoms), so H5 is taken [Q1] (60dc524; under the simulator within
+    2.2e-16 of `_becke` on a 14-atom cluster, numba route byte-identical to trunk). The pair
+    list is 3.2% of the step, so H4 is not taken [Q3]. Not in the plan: the fuzzy
+    integration's weights (`_hirshfeld_mwfn` on the fit's radial tables, 43 s) are the next
+    host item.
+- Job 2 (64149668, code at 60dc524: H3 and H5 on the device for the first time, the bench's
+  objective and Jacobian rows, the gate) is submitted.
 
 G3c, grounding for the plan (2026-12-29, workstation; host times are indicative, the device is
 an A5000):
