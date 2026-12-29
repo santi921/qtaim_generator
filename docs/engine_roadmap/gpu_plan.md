@@ -251,6 +251,113 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G3b, step 2: validation on the A100 (2026-12-28, NERSC job 64109500, gen0039_g shared QOS, one
+A100-SXM4-40GB, code at 8b09059, overlay venv, 1 h 24 min; follow-up job 64118064, 10 min;
+records `64109500.jsonl`, `64109500.e2e.jsonl`, `nersc_64109500.txt`, `64118064.p1b.jsonl`,
+`p1b_local.jsonl` in `data/engine_test_2026-12/gpu_pilot/` on the workstation):
+
+- Tests with `QTAIM_GEN_TEST_DEVICE=cuda`: 61 passed (tests/test_gpu_kernels.py and
+  tests/test_gpu_mbis.py).
+- Map gate, met: `gpu_kernel_bench.py --passes none --mbis 8` on the 12-job ladder, numba at 1
+  thread against `gpu_mbis.mbis_map`. E_m from the summed times 138 (gate 130); min / median /
+  max 55 / 135 / 150, and 115-150 for the jobs of 38 atoms or more; every evaluation repeats
+  bit for bit; largest relative difference 4.6e-15; peak device memory 1.95 GB at 211 atoms;
+  first call per job (layout build) 0.13-4.4 s, 28.4 s on the first job (kernel load, cold
+  cache on Lustre). The sweep job (64106292) gave 177 for the same piece setting: here the
+  numba reference is 10% faster and the device evaluation 13% slower (0.74-9.3 ms against
+  0.65-8.4 ms).
+- G3 gate: `scripts/perf/gpu_e2e_check.py`, `charge_engine.run` at full_set 1, numba route at 32
+  threads against the device route at 1 thread, on the 113-job set plus the 8 ladder jobs of
+  10-103 atoms (121 jobs).
+  - MBIS selection: 0 flips (117 default, 4 sigma_x1.5 on both routes). No key or non-float
+    differences.
+  - Other keys, largest difference: becke 1.9e-12 e; adch, cm5, hirshfeld, elf_fuzzy 4.5e-13;
+    vdd 2.8e-13; Becke and Hirshfeld fuzzy densities 1.1e-13; mbis_fuzzy_density 2.2e-10 e,
+    mbis_fuzzy_spin 4.4e-12; bond orders 2.4e-15; chelpg identical.
+  - mbis charges: 91 jobs below 1e-12 e, 16 between 1e-12 and 1e-10, 11 between 1e-10 and
+    1e-8, 2 at 5.6e-8 and 7.5e-8, and 1 at 3.1e-4 e (PuNO5Cl3 spin 1 TPSS X2C-TZVPall, on Pu).
+    The charge-fit cycle count differs on 44 of 121 jobs.
+- The four largest mbis differences, both routes at `MBIS_TOL` 1e-8 and 1e-11 (job 64118064 on
+  the A100 node; second line of each job: the workstation, numba on its CPU and an A5000).
+  Largest charge difference (e):
+
+  | job | routes at 1e-8 | numba 1e-8 vs 1e-11 | device 1e-8 vs 1e-11 | routes at 1e-11 |
+  |---|---|---|---|---|
+  | PuNO5Cl3 spin 1 TPSS (10 atoms), NERSC | 3.1e-4 | 2.3e-13 | 8.2e-12 | 3.1e-4 |
+  | same, workstation | 1.7e-11 | 1.2e-11 | 5.9e-12 | 7.4e-13 |
+  | MOR22 Sm3Ir3 (33 atoms), NERSC | 7.5e-8 | 1.8e-7 | 1.0e-7 | 3.3e-10 |
+  | same, workstation | 1.0e-7 | 1.8e-7 | 1.9e-7 | 2.9e-10 |
+  | MOR39 Er3Ce3 (12 atoms), NERSC | 5.6e-8 | 2.3e-8 | 3.4e-8 | 1.1e-11 |
+  | same, workstation | 4.1e-8 | 3.7e-9 | 3.8e-8 | 3.7e-12 |
+  | MOR39 Ru3Au3 (12 atoms), NERSC | 6.7e-9 | 2.7e-8 | 2.4e-8 | 3.5e-12 |
+  | same, workstation | 1.1e-8 | 1.0e-8 | 1.3e-9 | 4.2e-11 |
+
+  A second device run at 1e-8 is identical to the first on all four (0.0 e). The three tm_react
+  jobs are P1b: the routes agree within 3.3e-10 e at 1e-11, and at 1e-8 their difference is no
+  larger than the sum of the two distances to the 1e-11 solution.
+- The Pu job is not P1b. Its default-guess fit has two fixed points 3.1e-4 e apart on Pu, with
+  objectives 376.68954494735 and 376.68954634629 (3.7e-9 relative apart). numba on the NERSC
+  EPYC lands on the first, at 1e-8 and at 1e-11 (converged, rule "distance"); the device route
+  on the A100 and on the A5000, and numba on the workstation CPU, land on the second, which is
+  also where the sigma_x0.6 fit ends on every route. The gap is inside `MBIS_TIE_REL` (1e-8), so
+  the selection counts the default and the x0.6 fit as tied and keeps the default: "default" on
+  both routes, different charges. So the numba route itself differs by 3.1e-4 e between the two
+  CPUs on this job; the device route is not the cause. `MBIS_TIE_REL` was set from 112 local jobs
+  where distinct fixed points were 2.1e-6 or more apart; this pair is closer. Open decision,
+  for the engine trunk and not for this branch: accept (the difference is below
+  `MBIS_UNIQUE_TOL`, 0.005 e), or prefer the larger objective among converged fits whose charges
+  differ.
+- MBIS step on the device route (mbis_charge + mbis_fuzzy seconds, summed over the jobs of each
+  size class; 1 host thread). "map" is the three kernels with their uploads and download,
+  "layout" the pair sort and piece cut on the host, once per pair list; "rest" is what the
+  script does not time on its own (the MBIS-grid density and its Becke weights, the step
+  bookkeeping, the fuzzy integration after the refit):
+
+  | atoms | jobs | MBIS step | map | layout | Jacobian | objective | pair list | rest | numba route MBIS step, 32 threads |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 2-14 | 55 | 114 | 69 | 3 | 14 | 4 | 1 | 22 | 274 |
+  | 15-29 | 48 | 167 | 44 | 14 | 33 | 16 | 5 | 55 | 449 |
+  | 30-49 | 13 | 116 | 26 | 10 | 37 | 11 | 3 | 30 | 333 |
+  | 50-79 | 4 | 71 | 2 | 10 | 17 | 9 | 3 | 30 | 79 |
+  | 103 | 1 | 34 | 1 | 5 | 4 | 4 | 2 | 19 | 31 |
+  | all | 121 | 504 | 142 | 42 | 105 | 44 | 14 | 157 | 1166 |
+
+  186973 map calls. In the engine a map call costs 0.65-4.2 ms on the 8 ladder jobs (bench:
+  0.74-4.4 ms per evaluation), so the engine reaches the bench's time per evaluation; the
+  first job of the process pays about 6 s once for loading the kernels from the cache.
+- The 8 ladder jobs, device route MBIS step against the map's one-core time (bench seconds per
+  evaluation x the run's map calls):
+
+  | job | atoms | map calls | map, numba 1 thread s | device route MBIS step s | of it: map / layout / host rest s |
+  |---|---|---|---|---|---|
+  | PuNO5Cl3 TZVPD | 10 | 2124 | 86 | 2.4 | 1.4 / 0.1 / 0.9 |
+  | NpN6O18 TZVPP | 25 | 1158 | 86 | 4.0 | 0.9 / 0.3 / 2.8 |
+  | CmC16N8S8 TZVP | 38 | 1197 | 234 | 9.6 | 1.5 / 1.0 / 7.1 |
+  | CmC16N8S8 TZVPP | 38 | 4246 | 852 | 16.3 | 5.5 / 1.0 / 9.8 |
+  | BkC28H32 TZVPP | 61 | 280 | 102 | 15.6 | 0.7 / 2.7 / 12.3 |
+  | AmC27N2H42I SVP | 73 | 251 | 110 | 20.6 | 0.7 / 3.1 / 16.8 |
+  | NpC27N2H42I TZVPP | 73 | 340 | 151 | 28.4 | 1.0 / 3.4 / 24.1 |
+  | NpSi6C33H63 TZVP | 103 | 205 | 130 | 34.4 | 0.9 / 4.7 / 28.9 |
+
+- Whole run, 121 jobs, seconds summed: device route at 1 thread 1548, numba route at 32 threads
+  2176. Device route by step: chelpg 582 (38%), mbis_charge 417, becke 117, ibsi 107,
+  derivatives 100, mbis_fuzzy 87, fuzzy_bond 72, hirshfeld 38, load 20. The numba route at 32
+  threads: mbis_charge 1139, derivatives 751, fuzzy_bond 98, chelpg 55.
+- Reading [I]:
+  - The map is no longer what the MBIS step costs on the device route: 28% of it over the set,
+    3% on the jobs of 50 atoms or more. The step as a whole is 4-52 times one core's map time
+    on the ladder jobs (13 from the sums, 5 on the four jobs of 61 atoms or more), not 138.
+  - The map is 82-99% of the one-core MBIS step on the ladder jobs (86% over the four of 61
+    atoms or more), taking the device run's host parts as the numba route's. With f_m for the
+    map at 0.36-0.40 instead of 0.42, f is 0.72-0.76 and the cap 0.5 / (1 - f) is 1.8-2.1
+    (2.3 before); the device term is 2.7. The cap now binds, and the layout build is host time
+    the numba route does not have.
+  - What would raise it, in the order the table gives: the layout build on the device (the sort
+    is 9-14% of the step from 30 atoms up), then the Jacobian, the objective and the pair list,
+    which are loops over the same pairs.
+  - One-core times for the whole MBIS step were not measured here (the numba route ran at 32
+    threads); G4 measures the node-level ratio directly.
+
 G3b, step 1 (2026-12-28; local, and NERSC job 64106292 for the piece length):
 
 - Piece length, prototype with a two-level last sum (numba-cuda only, the 12-job ladder, 6
