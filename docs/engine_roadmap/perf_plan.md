@@ -590,7 +590,30 @@ Work plan (agreed 2026-12-01): two PRs, each measured locally first (P3), then o
   the accelerated fit fails at 1,000 and the plain fallback converges after its first merge check.
   The LRC tm_react run of the same script was not done (decided 2026-12-28).
 
-| Option | Prototype gain | What to measure before deciding |
+3b plan (agreed 2026-12-28, branch perf/phase3b stacked on perf/phase3a, ENGINE_VERSION 13,
+routine qtaim): seed thinning at 0.2 Bohr and the 0.10 Bohr bond-path step, plus QTAIM stage
+timers in provenance (`engines.qtaim_engine.timings_s`: search, reseed, properties, bond_paths).
+The capture radius as listed (a CP of an earlier stage) does nothing since 2.5 merged the
+non-nuclear stages into one Newton batch; in-batch capture (against seeds of the batch that
+converged at an earlier iteration) is type-blind, so it would lose the 0.0115 Bohr BCP-RCP case.
+Measured as a script only, to be added if it gains more than about 10% with identical CP sets.
+
+3b results (local, 1 thread, 113 jobs = the 87-job QTAIM set and the 3a MBIS set; production
+settings superset/engine/exact; stage timers and counters taken in the harness, identically for
+every variant; scripts and outputs in data/engine_test_2026-12/qtaim3b):
+
+| variant vs 3a | Newton steps | path gradient evaluations | QTAIM seconds (sum) | CP sets |
+|---|---|---|---|---|
+| thinning only | 0.833 | 1.000 | 903 -> 825 (1.09x) | identical; positions within 7.9e-15 Bohr |
+| 3b (thinning + 0.10 Bohr step) | 0.833 | 0.310 | 903 -> 727 (1.24x) | identical; positions within 7.9e-15 Bohr, properties within 5.5e-13 |
+| 3b + in-batch capture 0.03 Bohr (script) | 0.758 | 0.310 | 903 -> 669 (1.35x) | identical; positions within 4.7e-14 Bohr |
+
+- Thinning gains less than the prototype (0.655-0.735 of evaluations), which was measured against
+  an engine without the 2.5 bitwise dedup; over the dedup the prototype's 87-job figure is
+  0.694 / 0.845 = 0.82, close to the 0.833 here.
+- Every BCP connects the same atoms; Poincare-Hopf sums, dropped counts and near pairs unchanged.
+- Capture: 8% less QTAIM time than 3b, below the bar, and untested on the BCP-RCP case: left out.
+- Time split on this set (3a): search 77%, bond paths 15%, properties 7%, reseed 0.6%.
 |---|---|---|
 | MBIS stall stop (first; agreed 2026-11-30). Done in 3a (ENGINE_VERSION 12), fuzzy refit only, extrapolated rule; see 3a results above. Original proposal: in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY). Keep the chord retries in later fallback chunks: MOR3_V2 converges by a later chunk's chord (4045 evaluations, 1.2e-10 e from the reference), and without them stops 2.3e-7 e short in 7449 |
 | MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop). Done in 3a (rule "dropped", check fits without fallback); see 3a results above | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
