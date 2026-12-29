@@ -24,7 +24,7 @@ from qtaim_gen.source.data.multiwfn import (
     SURFACE_ENGINE_ROUTINES,
 )
 
-ENGINE_VERSION = 12
+ENGINE_VERSION = 13
 
 # the sub-engine that produces each engine routine: the "by" of its provenance entry
 ROUTINE_ENGINE = {
@@ -78,6 +78,10 @@ ENGINE_CHANGES = {
                  "\"dropped\"); a distance stop on a borrowed Jacobian needs a fresh-Jacobian step to "
                  "confirm it; a check fit borrows the default fit's Jacobian only when their shell "
                  "layouts match"},
+    13: {"added": frozenset(), "changed": frozenset({"qtaim"}),
+         "note": "QTAIM engine: a seed within 0.2 Bohr of an earlier kept seed is dropped before Newton "
+                 "(was: only bitwise repeats); bond paths take RK2 steps of 0.10 Bohr after the first "
+                 "(was 0.03), at most 600 points (60 Bohr, as before)"},
 }
 
 

@@ -2137,6 +2137,9 @@ def _run_qtaim_engine(folder: str, n_threads: int, logger: logging.Logger, resta
         f.write(cp_search.qtaim_engine_out(res, elapsed, settings))
     _update_timing(folder, "qtaim_engine", elapsed, logger)
     provenance.record_routines(folder, ["qtaim"], "qtaim_engine", ENGINE_VERSION, spec=settings)
+    provenance.record_engine(folder, "qtaim_engine", {
+        "version": ENGINE_VERSION, "timings_s": {k: round(v, 3) for k, v in res["timings_s"].items()},
+        "path_evaluations": res["path_evaluations"], "stats": res["stats"]})
     logger.info("qtaim_engine: %d CPs %s, Poincare-Hopf %d (all found %d) in %.2f s",
                 len(res["pos"]), [int((res["type"] == t).sum()) for t in range(4)], res["poincare_hopf"],
                 res["poincare_hopf_full_set"], elapsed)

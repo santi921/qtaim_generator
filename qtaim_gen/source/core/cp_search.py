@@ -22,12 +22,15 @@ BCP-RCP pair). seeds="delaunay" replaces the O(N k^3) triads and quads with
 O(N) seeds from the Delaunay triangulation of the nuclei: nuclei; points at
 0.3, 0.5, 0.7 along every vdW-close pair; centroids of triangles and
 tetrahedra whose edges all pass the vdW test. Newton steps are capped at
-TRUST_RADIUS. Converged points are deduplicated by ascending |g| (then
+TRUST_RADIUS. A seed within SEED_THIN of an earlier kept seed is dropped
+before Newton. Converged points are deduplicated by ascending |g| (then
 position), so the CP kept from a cluster does not depend on seed order.
 seeds="superset" runs Multiwfn's seeds and the Delaunay ones together: on 88
 local jobs the Delaunay seeds alone missed 4 weak (rho 8e-4 to 4e-3) ring and
 cage CPs that Multiwfn's triads and quads find.
 """
+
+import time
 
 import numpy as np
 from numba import njit
@@ -208,44 +211,65 @@ def _nucleus_frame(wfx, atom):
     return {**wfx, "coords": wfx["coords"] - wfx["coords"][atom]}
 
 
-def _dedup_stages(stages):
+SEED_THIN = 0.2  # Bohr: engine-mode seeds this close to an earlier kept seed are dropped (0.5 lost CPs)
+
+
+def _dedup_stages(stages, thin=SEED_THIN):
     """Drop every seed after the first stage (the nuclei, kept whole: their index is the
-    atom index) that is bitwise equal to an earlier one, in stage then seed order. In
-    superset mode the Delaunay face and tetrahedron centroids repeat about half of the
-    triad and quad seeds; a repeated seed would only re-find the same CP. Returns the
-    stages and the number dropped per stage."""
+    atom index) that lies within thin Bohr of an earlier kept seed, nuclei included, in
+    stage then seed order. In superset mode the Delaunay face and tetrahedron centroids
+    repeat about half of the triad and quad seeds bitwise, and many more seeds sit a few
+    tenths of a Bohr apart; such a seed would only re-find the same CP. Returns the
+    stages and, per stage, the number dropped as bitwise repeats of a kept seed and the
+    number dropped as merely close to one."""
+    cells = {}
+
+    def add(p):
+        cells.setdefault(tuple(np.floor(p / thin).astype(np.int64)), []).append(p)
+
+    for p in stages[0][1]:
+        add(p)
     seen = {p.tobytes() for p in stages[0][1]}
-    out, dropped = [stages[0]], [0]
+    out, repeats, thinned = [stages[0]], [0], [0]
+    t2 = thin * thin
     for stage, pts in stages[1:]:
-        keep = []
+        keep, nrep = [], 0
         for i, p in enumerate(pts):
-            k = p.tobytes()
-            if k not in seen:
+            if p.tobytes() in seen:
+                nrep += 1
+                continue
+            c = np.floor(p / thin).astype(np.int64)
+            near = any(((p - q) ** 2).sum() <= t2
+                       for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+                       for q in cells.get((c[0] + dx, c[1] + dy, c[2] + dz), ()))
+            if not near:
                 keep.append(i)
-                seen.add(k)
+                seen.add(p.tobytes())
+                add(p)
         out.append((stage, pts[keep]))
-        dropped.append(len(pts) - len(keep))
-    return out, dropped
+        repeats.append(nrep)
+        thinned.append(len(pts) - len(keep) - nrep)
+    return out, repeats, thinned
 
 
 def _engine_search(wfx, basis, minicpdis, superset):
     """Engine-mode search: nuclei first (gradient criterion off), then every other seed
-    stage in one Newton batch (seeds deduplicated across stages), so the batch's blocks
+    stage in one Newton batch (seeds thinned across stages, _dedup_stages), so the batch's blocks
     are denser; per-stage statistics come from each seed's stage label."""
     cand_x, cand_eig, cand_g, cand_stage, cand_frame, cand_off = [], [], [], [], [], []
     stages = [("nuclei", wfx["coords"].copy())]
     if superset:
         stages += multiwfn_seeds(wfx["coords"], wfx["atnums"])[1:]
     stages.append(("delaunay", delaunay_seeds(wfx["coords"], wfx["atnums"])))
-    stages, dropped = _dedup_stages(stages)
+    stages, repeats, thinned = _dedup_stages(stages)
     rest = [(s, p) for s, p in stages[1:] if len(p)]
     batches = [("nuclei", stages[0][1], np.array(["nuclei"] * len(stages[0][1])), 1.0)]
     if rest:
         batches.append(("merged", np.concatenate([p for _, p in rest]),
                         np.concatenate([[s] * len(p) for s, p in rest]), GRADCONV))
-    stage_stats = {s: {"stage": s, "seeds": len(p), "duplicate_seeds": d, "converged": 0, "singular": 0, "maxcyc": 0,
-                       "newton_steps": 0, "precision_limited": 0, "nucleus_frame": 0}
-                   for (s, p), d in zip(stages, dropped)}
+    stage_stats = {s: {"stage": s, "seeds": len(p), "duplicate_seeds": d, "thinned_seeds": t, "converged": 0,
+                       "singular": 0, "maxcyc": 0, "newton_steps": 0, "precision_limited": 0, "nucleus_frame": 0}
+                   for (s, p), d, t in zip(stages, repeats, thinned)}
     for batch, pts, labels, gconv in batches:
         if not len(pts):
             continue
@@ -423,7 +447,8 @@ PATH_STEP = 0.03  # Bohr, pathstepsize
 PATH_END = 0.05  # Bohr, discritpathfin
 PATH_MAXPT = 451  # maxpathpttry
 NCP_ATOM_DIST = 0.15 / B2A  # NCP2atmidx: a nucleus within 0.15 Angstrom
-ENGINE_PATH_MAXPT = 2000
+ENGINE_PATH_STEP = 0.10  # Bohr, engine mode after the first step (0 of 1,671 BCPs changed end CPs vs 0.03)
+ENGINE_PATH_MAXPT = 600  # 60 Bohr of path, as 2000 points at PATH_STEP
 
 
 def ncp_atoms(cps, coords):
@@ -447,15 +472,18 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
     points, and per BCP the connected atoms as BCP2atmidx assigns them (both
     paths must end at nuclear CPs mapped to atoms, else (-1, -1)).
 
-    mode="engine" keeps every trajectory identical until Multiwfn would stop,
-    so every pair Multiwfn assigns is kept, and removes its three failure
-    modes: only nuclear CPs end a path (Multiwfn also stops at any other CP
-    within PATH_END), a rho decrease halves that path's step and retries from
-    the last point (down to PATH_STEP / 64), and up to ENGINE_PATH_MAXPT points."""
+    mode="engine" takes RK2 steps of ENGINE_PATH_STEP after the first and
+    removes Multiwfn's three failure modes: only nuclear CPs end a path
+    (Multiwfn also stops at any other CP within PATH_END), a rho decrease halves
+    that path's step and retries from the last point (down to step / 64), and up
+    to ENGINE_PATH_MAXPT points. Also returns the number of points at which the
+    gradient was evaluated."""
     engine = mode == "engine"
     if mode not in ("multiwfn", "engine"):
         raise ValueError(f"unknown path mode {mode!r}")
     maxpt = ENGINE_PATH_MAXPT if engine else PATH_MAXPT
+    step = ENGINE_PATH_STEP if engine else PATH_STEP
+    nevals = 0
     pos = cps["pos"]
     targets = np.flatnonzero(cps["type"] == 0) if engine else np.arange(len(pos))
     bcps = np.flatnonzero(cps["type"] == 1)
@@ -469,7 +497,7 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
         x = np.concatenate([pos[bcps] + PATH_STEP * v, pos[bcps] - PATH_STEP * v])
         x_prev = np.concatenate([pos[bcps], pos[bcps]])
         rho_old = np.concatenate([d["rho"], d["rho"]])
-        h = np.full(2 * nb, PATH_STEP)
+        h = np.full(2 * nb, step)
         owner = np.concatenate([bcps, bcps])
         slot = np.concatenate([np.zeros(nb, dtype=np.int64), np.ones(nb, dtype=np.int64)])
         row = np.concatenate([np.arange(nb), np.arange(nb)])
@@ -488,6 +516,7 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
             if ipt == maxpt or not len(active):
                 break
             g = density_derivatives(x[active], wfx, basis, hessian=False)
+            nevals += len(active)
             rho, k1 = g["rho"], g["gradient"]
             # findpath compares rho here with the value of its last density call, which
             # is the RK2 midpoint of the step that led here (rho_old), not the last point
@@ -496,10 +525,11 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
                 back = active[~ok]
                 h[back] *= 0.5
                 x[back] = x_prev[back]
-                retry = back[h[back] >= PATH_STEP / 64]
+                retry = back[h[back] >= step / 64]
                 # a retried path steps again from its last accepted point
                 if len(retry):
                     gr = density_derivatives(x[retry], wfx, basis, hessian=False)["gradient"]
+                    nevals += len(retry)
                     k1 = np.concatenate([k1[ok], gr])
                     active = np.concatenate([active[ok], retry])
                 else:
@@ -508,6 +538,7 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
                 active, k1 = active[ok], k1[ok]
             k1 = k1 / np.linalg.norm(k1, axis=1)[:, None]
             mid = density_derivatives(x[active] + 0.5 * h[active, None] * k1, wfx, basis, hessian=False)
+            nevals += len(active)
             k2 = mid["gradient"]
             rho_old[active] = mid["rho"]
             x_prev[active] = x[active]
@@ -525,7 +556,7 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
                 j = a
         if i >= 0 and j >= 0:
             pairs[b] = (i, j)
-    return {"bcp": bcps, "ends": ends, "npts": npts, "atoms": pairs, "ncp_atom": atom}
+    return {"bcp": bcps, "ends": ends, "npts": npts, "atoms": pairs, "ncp_atom": atom, "evaluations": nevals}
 
 
 # ---------------------------------------------------------------- full analysis and CPprop.txt
@@ -574,16 +605,23 @@ def analyze(wfx, basis, seeds="superset", paths="engine", boys_mode="exact", res
     sphere-seed rounds (reseed_rounds, default RESEED_ROUNDS; () disables, and
     seeds="multiwfn" disables it unless given). Both sums are returned:
     poincare_hopf (kept CPs) and poincare_hopf_full_set; then CPs with rho <
-    WEAK_DROP are dropped and those with rho < WEAK_FLAG flagged.
+    WEAK_DROP are dropped and those with rho < WEAK_FLAG flagged. timings_s holds the
+    seconds of search, reseed, properties and bond_paths.
     seeds="multiwfn" keeps Multiwfn's CP order (so cp_num matches); other modes
     use the canonical order."""
     from qtaim_gen.source.core.qtaim_engine import point_properties
 
+    t = {}
+    t0 = time.perf_counter()
     cps = search(wfx, basis, seeds=seeds)
+    t["search"] = time.perf_counter() - t0
     if reseed_rounds is None:
         reseed_rounds = () if seeds == "multiwfn" else RESEED_ROUNDS
+    t0 = time.perf_counter()
     cps, reseed_stats = reseed(cps, wfx, basis, rounds=reseed_rounds)
+    t["reseed"] = time.perf_counter() - t0
     cps["stats"] = cps["stats"] + reseed_stats
+    t0 = time.perf_counter()
     props = point_properties(cps["pos"], wfx, basis, esp=True, boys_mode=boys_mode)
     # nuclear CPs converged in their nucleus's frame: evaluate them there too, or the
     # properties see the same rounded coordinate (the gradient back at its floor)
@@ -594,6 +632,7 @@ def analyze(wfx, basis, seeds="superset", paths="engine", boys_mode="exact", res
                                  boys_mode=boys_mode)
         for k in props:
             props[k][i] = local[k][0]
+    t["properties"] = time.perf_counter() - t0
     counts = np.bincount(cps["type"], minlength=4)
     ph = int(counts[0] - counts[1] + counts[2] - counts[3])
     keep = np.flatnonzero(props["rho"] >= WEAK_DROP)
@@ -601,7 +640,9 @@ def analyze(wfx, basis, seeds="superset", paths="engine", boys_mode="exact", res
     cps = {"pos": cps["pos"][keep], "type": cps["type"][keep], "stage": [cps["stage"][i] for i in keep],
            "stats": cps["stats"]}
     props = {k: v[keep] for k, v in props.items()}
+    t0 = time.perf_counter()
     bp = bond_paths(cps, wfx, basis, mode=paths)
+    t["bond_paths"] = time.perf_counter() - t0
     order = np.arange(len(keep)) if seeds == "multiwfn" else _canonical_order(
         cps, bp["ncp_atom"], bp["atoms"], bp["bcp"], wfx["coords"])
     pair = np.full((len(keep), 2), -1, dtype=np.int64)
@@ -618,7 +659,8 @@ def analyze(wfx, basis, seeds="superset", paths="engine", boys_mode="exact", res
         "weak": np.flatnonzero(props["rho"][order] < WEAK_FLAG),
         "near_pairs": _near_pairs(cps["pos"][order]),
         "poincare_hopf": ph_kept, "poincare_hopf_full_set": ph, "dropped": int(counts.sum() - len(keep)),
-        "counts_full_set": counts.tolist(), "stats": cps["stats"],
+        "counts_full_set": counts.tolist(), "stats": cps["stats"], "path_evaluations": int(bp["evaluations"]),
+        "timings_s": t,
     }
 
 

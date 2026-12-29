@@ -33,6 +33,12 @@ def test_mbis_recorded_before_version_12_is_stale():
     assert is_current("mbis", 12) and is_current("hirshfeld", 4)
 
 
+def test_qtaim_recorded_before_version_13_is_stale():
+    # version 13 thinned the seeds and lengthened the bond-path step
+    assert not is_current("qtaim", 12) and is_current("qtaim", 13)
+    assert is_current("mbis", 13)
+
+
 def test_timing_total_skips_metadata():
     timings = {"qtaim": 2.0, "charge_engine": 3.0, TIMINGS_PATCHED_KEY: {"qtaim": "log"}}
     assert timing_total(timings) == 5.0
