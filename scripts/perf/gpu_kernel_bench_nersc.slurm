@@ -8,7 +8,9 @@
 # LIST: raw job folders, one per line (wavefunctions are rebuilt into $WORK/wfx, kept between runs),
 # or orca.wfx paths. Optional: WORK, ATOMS (atom grids per job, default 3), SWEEP (BLOCK_ELEMENTS
 # values for a block-size sweep on the first, middle and last job), TESTS=0 (skip the tests),
-# BENCH (extra gpu_kernel_bench.py flags, e.g. "--passes '' --mbis 10"), ORCA_2MKL.
+# BENCH (extra gpu_kernel_bench.py flags, e.g. "--passes '' --mbis 10"), ORCA_2MKL, VENV (a venv
+# over the generator env that holds numba-cuda, used for python when set), E2E (orca.wfx paths for
+# gpu_e2e_check.py, after the benchmark; E2E_THREADS, E2E_FULL_SET).
 #SBATCH -A gen0039_g
 #SBATCH -C gpu
 #SBATCH -q shared
@@ -33,13 +35,14 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THRE
 export NUMBA_CACHE_DIR=$WORK/nbc TMPDIR=$WORK/tmp
 mkdir -p $WORK/wfx $WORK/tmp $WORK/out
 ulimit -s unlimited
+[ -n "${VENV:-}" ] && source $VENV/bin/activate
 OUT=$WORK/out/${SLURM_JOB_ID:-local}
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 python -c "import torch, numba; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), 'numba', numba.__version__)"
 
 if [ "${TESTS:-1}" != 0 ]; then
   echo "== tests on cuda"
-  ( cd $CODE && QTAIM_GEN_TEST_DEVICE=cuda python -m pytest tests/test_gpu_kernels.py -q -p no:cacheprovider ) || echo "tests exited with $?"
+  ( cd $CODE && QTAIM_GEN_TEST_DEVICE=cuda python -m pytest tests/test_gpu_kernels.py tests/test_gpu_mbis.py -q -p no:cacheprovider ) || echo "tests exited with $?"
 fi
 
 echo "== wavefunctions"
@@ -65,4 +68,10 @@ if [ -n "${SWEEP:-}" ]; then
     python $CODE/scripts/perf/gpu_kernel_bench.py --device cuda --list $OUT.sweep.txt --atoms 1 \
       --block_elements $be --block_max 65536 --mbis 0 --out $OUT.sweep.jsonl
   done
+fi
+
+if [ -n "${E2E:-}" ]; then
+  echo "== charge_engine.run on both routes (numba route at ${E2E_THREADS:-32} threads)"
+  NUMBA_NUM_THREADS=${E2E_THREADS:-32} python $CODE/scripts/perf/gpu_e2e_check.py --device cuda --list $E2E \
+    --full_set ${E2E_FULL_SET:-1} --out $OUT.e2e.jsonl
 fi

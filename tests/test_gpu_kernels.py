@@ -141,61 +141,6 @@ def test_density_pass_on_the_device(name, device, monkeypatch):
     _close(spin, ref[1], scale)
 
 
-def _mbis_problem(name):
-    """The MBIS charge-grid fit of a fixture: Becke-weighted density, pair list, first guess."""
-    from qtaim_gen.source.core import charge_engine as ce
-
-    wfx = ce.read_wfx(os.path.join(FIXTURES, name, "orca.wfx"))
-    basis = ce.prepare_basis(wfx)
-    atnums, coords = wfx["atnums"], wfx["coords"]
-    rinv, aij = ce.becke_pair_tables(atnums, coords)
-    grid, wts = ce.multiwfn_atom_grid(*ce.mbis_grid_size(atnums), 10.0)
-    td = np.zeros((len(atnums), len(wts)))
-    for b in range(len(atnums)):
-        pts = grid + coords[b]
-        td[b] = ce._becke(pts, coords, rinv, aij, ce.BECKE_TOL)[:, b] * wts * ce.density(pts, coords, basis, wfx)[0]
-    return td, ce.mbis_pairs(grid, coords, td, atnums), ce.mbis_guesses(atnums)[0][1]
-
-
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("name", NAMES)
-def test_mbis_map_matches_the_numba_route(name, device, monkeypatch):
-    """Along a plain iteration: populations and width integrals within 1e-11 of the largest,
-    repeated bit for bit, also with the pairs in many chunks; through the switch too."""
-    from qtaim_gen.source.core import charge_engine as ce
-    from qtaim_gen.source.core import gpu_kernels as gk
-
-    td, pairs, (mshell, pop, sig) = _mbis_problem(name)
-    key = (id(pairs[1]), device)
-    for chunk in (gk.MBIS_CHUNK_PAIRS, 20000):
-        monkeypatch.setattr(gk, "MBIS_CHUNK_PAIRS", chunk)
-        gk._MBIS_PAIRS.pop(key, None)
-        p, s = pop, sig
-        for _ in range(12):
-            ref_p, ref_s = ce._mbis_cycle(td, pairs, mshell, p, s)
-            amp, dmax, _ = ce._mbis_amp_dmax(mshell, p, s)
-            new_p, new_s = gk.mbis_map(td, pairs, amp, s, dmax, device)
-            again = gk.mbis_map(td, pairs, amp, s, dmax, device)
-            assert np.array_equal(again[0], new_p) and np.array_equal(again[1], new_s)
-            assert np.abs(new_p - ref_p).max() <= 1e-11 * np.abs(ref_p).max()
-            assert np.abs(new_s - ref_s).max() <= 1e-11 * np.abs(ref_s).max()
-            p, s = ce._mbis_step(td, pairs, mshell, p, s)
-        assert len(gk._MBIS_PAIRS[key].chunks) > (1 if chunk == 20000 else 0)
-    monkeypatch.setenv("QTAIM_GEN_DEVICE", device)
-    via_p, via_s = ce._mbis_cycle(td, pairs, mshell, pop, sig)
-    monkeypatch.delenv("QTAIM_GEN_DEVICE")
-    ref_p, ref_s = ce._mbis_cycle(td, pairs, mshell, pop, sig)
-    assert np.abs(via_p - ref_p).max() <= 1e-11 * np.abs(ref_p).max()
-    assert np.abs(via_s - ref_s).max() <= 1e-11 * np.abs(ref_s).max()
-    # another density on the same pair list replaces the device copy of the weights
-    amp, dmax, _ = ce._mbis_amp_dmax(mshell, pop, sig)
-    half_p, _ = gk.mbis_map(td * 0.5, pairs, amp, sig, dmax, device)
-    assert np.abs(half_p - 0.5 * ref_p).max() <= 1e-11 * np.abs(ref_p).max()
-    del pairs
-    gc.collect()
-    assert key not in gk._MBIS_PAIRS
-
-
 @pytest.mark.parametrize("device", DEVICES)
 def test_small_blocks_and_a_block_no_primitive_reaches(monkeypatch, device):
     from qtaim_gen.source.core import gpu_kernels as gk
@@ -268,9 +213,10 @@ def _numbers(obj, path=()):
         yield path, obj
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("full_set", [0, 1])
 @pytest.mark.parametrize("name", NAMES)
-def test_charge_engine_run_on_the_device(name, full_set, monkeypatch):
+def test_charge_engine_run_on_the_device(name, full_set, device, monkeypatch):
     """The whole engine through the switch, with the Fukui functions: the same keys, every
     stored value within 1e-9 of the numba route (the MBIS fits, which stop at 1e-8 e, within
     1e-6), and the device in the metadata."""
@@ -279,10 +225,10 @@ def test_charge_engine_run_on_the_device(name, full_set, monkeypatch):
     path = os.path.join(FIXTURES, name, "orca.wfx")
     molden = os.path.join(FIXTURES, name, "orca_window.molden.input")
     ref = ce.run(path, full_set=full_set, molden_path=molden)
-    monkeypatch.setenv("QTAIM_GEN_DEVICE", "cpu")
+    monkeypatch.setenv("QTAIM_GEN_DEVICE", device)
     new = ce.run(path, full_set=full_set, molden_path=molden)
     assert ref["_meta"]["fukui"] is not None
-    assert new["_meta"].pop("device")["device"] == "cpu"
+    assert new["_meta"].pop("device")["device"] == device
     ref.pop("_meta")
     new.pop("_meta")
     ref_items, new_items = dict(_numbers(ref)), dict(_numbers(new))

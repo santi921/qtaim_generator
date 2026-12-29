@@ -1,0 +1,137 @@
+"""The MBIS map on a CUDA device (core/gpu_mbis.py): its kernels under numba-cuda's simulator
+(no GPU needed), the switch, and with QTAIM_GEN_TEST_DEVICE=cuda the map on that device."""
+
+import gc
+import importlib.util
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    any(importlib.util.find_spec(m) is None for m in ("numba", "torch", "numba_cuda")),
+    reason="needs numba, torch and numba-cuda")
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "test_files", "charge_engine")
+NAMES = ["XeCl4_step2_0_1", "rmechdb_652_step10_0_2"]
+SMALL_GRID = (3, 170)  # radial, angular: about 7,000 pairs (the simulator runs 5,000 pairs a second)
+DEVICE = os.environ.get("QTAIM_GEN_TEST_DEVICE", "")
+on_cuda = pytest.mark.skipif(not DEVICE.startswith("cuda"), reason="needs QTAIM_GEN_TEST_DEVICE=cuda")
+
+
+def _problem(name, grid_size=None):
+    """An MBIS fit of a fixture: Becke-weighted density, pair list, first guess. grid_size:
+    (radial, angular) points in place of the MBIS charge grid."""
+    from qtaim_gen.source.core import charge_engine as ce
+
+    wfx = ce.read_wfx(os.path.join(FIXTURES, name, "orca.wfx"))
+    basis = ce.prepare_basis(wfx)
+    atnums, coords = wfx["atnums"], wfx["coords"]
+    rinv, aij = ce.becke_pair_tables(atnums, coords)
+    grid, wts = ce.multiwfn_atom_grid(*(grid_size or ce.mbis_grid_size(atnums)), 10.0)
+    td = np.zeros((len(atnums), len(wts)))
+    for b in range(len(atnums)):
+        pts = grid + coords[b]
+        td[b] = ce._becke(pts, coords, rinv, aij, ce.BECKE_TOL)[:, b] * wts * ce.density(pts, coords, basis, wfx)[0]
+    return td, ce.mbis_pairs(grid, coords, td, atnums), ce.mbis_guesses(atnums)[0][1]
+
+
+def _close(new, ref):
+    assert np.abs(new - ref).max() <= 1e-11 * np.abs(ref).max()
+
+
+SIMULATED = """
+import sys
+import numpy as np
+import numba
+assert numba.config.ENABLE_CUDASIM
+sys.path.insert(0, sys.argv[1])
+import test_gpu_mbis as t
+from qtaim_gen.source.core import charge_engine as ce
+from qtaim_gen.source.core import gpu_mbis as gm
+
+td, pairs, (mshell, pop, sig) = t._problem(sys.argv[2], t.SMALL_GRID)
+nat, npts, ns = td.shape[0], len(pairs[0]) - 1, gm.NS
+for piece, group in ((16, 4), (gm.MBIS_PIECE, gm.MBIS_GROUP)):
+    a = gm._layout(pairs, nat, piece, group)
+    assert len(a["group_start"]) > nat or piece > 16
+    share = np.zeros(npts)
+    partial, grouped = (np.zeros((len(a[k]), 2 * ns)) for k in ("piece_atom", "group_start"))
+    total = np.zeros((nat, 2 * ns))
+    p, s = pop, sig
+    for it in range(2):
+        ref_p, ref_s = ce._mbis_cycle(td, pairs, mshell, p, s)
+        amp, dmax, dmax_atom = ce._mbis_amp_dmax(mshell, p, s)
+        gm._evaluate(a, td.reshape(-1), amp, s, dmax, dmax_atom, share, partial, grouped, total)
+        if it == 0:
+            first = total.copy()
+            total[:] = np.nan
+            gm._evaluate(a, td.reshape(-1), amp, s, dmax, dmax_atom, share, partial, grouped, total)
+            assert np.array_equal(first, total)
+        t._close(total[:, :ns], ref_p)
+        t._close(total[:, ns:], ref_s)
+        p, s = ce._mbis_step(td, pairs, mshell, p, s)
+print("simulated pairs", len(pairs[1]))
+"""
+
+
+def test_kernels_match_the_numba_route_under_the_simulator():
+    """The kernels on host arrays (numba-cuda's simulator, set before numba is imported, so in
+    a subprocess), along a plain iteration on a small grid: populations and width integrals
+    within 1e-11 of the largest, repeated bit for bit, at two piece lengths."""
+    tests = os.path.dirname(os.path.abspath(__file__))
+    env = {k: v for k, v in os.environ.items() if k != "QTAIM_GEN_DEVICE"}
+    env.update(NUMBA_ENABLE_CUDASIM="1", CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.path.dirname(tests))
+    done = subprocess.run([sys.executable, "-c", SIMULATED, tests, NAMES[1]], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "simulated pairs" in done.stdout
+
+
+def test_the_map_stays_on_the_numba_route_off_cuda(monkeypatch):
+    from qtaim_gen.source.core import charge_engine as ce
+
+    td, pairs, (mshell, pop, sig) = _problem(NAMES[1], SMALL_GRID)
+    assert len(pairs[1]) >= ce.GPU_MIN_POINTS
+    ref = ce._mbis_cycle(td, pairs, mshell, pop, sig)
+    monkeypatch.setenv("QTAIM_GEN_DEVICE", "cpu")
+    new = ce._mbis_cycle(td, pairs, mshell, pop, sig)
+    assert np.array_equal(new[0], ref[0]) and np.array_equal(new[1], ref[1])
+
+
+@on_cuda
+@pytest.mark.parametrize("name", NAMES)
+def test_map_matches_the_numba_route_on_the_device(name, monkeypatch):
+    """On the MBIS charge grid, along a plain iteration: within 1e-11 of the largest, repeated
+    bit for bit; through the switch; another density on the same pair list; the layout goes
+    with the pair list."""
+    from qtaim_gen.source.core import charge_engine as ce
+    from qtaim_gen.source.core import gpu_mbis as gm
+
+    monkeypatch.delenv("QTAIM_GEN_DEVICE", raising=False)
+    td, pairs, (mshell, pop, sig) = _problem(name)
+    key = (id(pairs[1]), DEVICE)
+    p, s = pop, sig
+    for _ in range(12):
+        ref_p, ref_s = ce._mbis_cycle(td, pairs, mshell, p, s)
+        amp, dmax, _ = ce._mbis_amp_dmax(mshell, p, s)
+        new_p, new_s = gm.mbis_map(td, pairs, amp, s, dmax, DEVICE)
+        again = gm.mbis_map(td, pairs, amp, s, dmax, DEVICE)
+        assert np.array_equal(again[0], new_p) and np.array_equal(again[1], new_s)
+        _close(new_p, ref_p)
+        _close(new_s, ref_s)
+        p, s = ce._mbis_step(td, pairs, mshell, p, s)
+    ref_p, ref_s = ce._mbis_cycle(td, pairs, mshell, pop, sig)
+    monkeypatch.setenv("QTAIM_GEN_DEVICE", DEVICE)
+    via_p, via_s = ce._mbis_cycle(td, pairs, mshell, pop, sig)
+    monkeypatch.delenv("QTAIM_GEN_DEVICE")
+    _close(via_p, ref_p)
+    _close(via_s, ref_s)
+    amp, dmax, _ = ce._mbis_amp_dmax(mshell, pop, sig)
+    half_p, _ = gm.mbis_map(td * 0.5, pairs, amp, sig, dmax, DEVICE)
+    assert np.abs(half_p - 0.5 * ref_p).max() <= 1e-11 * np.abs(ref_p).max()
+    assert key in gm._LAYOUTS
+    del pairs
+    gc.collect()
+    assert key not in gm._LAYOUTS

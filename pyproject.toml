@@ -21,6 +21,9 @@ wandb = ["wandb>=0.15.0"]
 dev = ["pytest>=7.4.0", "pytest-cov>=7.0.0", "ruff>=0.0.285", "pytest-asyncio>=0.26.0"]
 # charge/surface engines (core/charge_engine.py, core/surface_engine.py)
 engine = ["numba>=0.60", "threadpoolctl>=3"]
+# GPU route of the engines (core/gpu_kernels.py, core/gpu_mbis.py; QTAIM_GEN_DEVICE=cuda). cuda-bindings:
+# pip accepts 13.2 with numba-cuda, whose cuda-core then fails at import
+gpu = ["torch", "numba-cuda[cu13]>=0.30", "cuda-bindings>=13.5,<14"]
 
 
 [tool.setuptools]

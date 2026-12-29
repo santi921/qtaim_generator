@@ -834,10 +834,10 @@ def _mbis_cycle(tmpden, pairs, mshell, pop, sig, block=4096):
     pptr, pj, pd, maxpairs = pairs
     amp, dmax, dmax_atom = _mbis_amp_dmax(mshell, pop, sig)
     device = gpu_device(len(pj))
-    if device:
-        from qtaim_gen.source.core import gpu_kernels
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_mbis
 
-        return gpu_kernels.mbis_map(tmpden, pairs, amp, sig, dmax, device)
+        return gpu_mbis.mbis_map(tmpden, pairs, amp, sig, dmax, device)
     ppop, psig = _mbis_map_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, block,
                                   maxpairs * MBIS_MAXSHELL)
     return ppop.sum(axis=0), psig.sum(axis=0)

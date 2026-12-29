@@ -90,21 +90,18 @@ def main():
     p.add_argument("--passes", default="density,elf,hessian", help="grid passes to run, comma separated (may be empty)")
     p.add_argument("--block_elements", type=int, default=None, help="gpu_kernels.BLOCK_ELEMENTS")
     p.add_argument("--block_max", type=int, default=None, help="gpu_kernels.BLOCK_MAX")
-    p.add_argument("--chunk_pairs", type=int, default=None, help="gpu_kernels.MBIS_CHUNK_PAIRS")
     p.add_argument("--out", default=None, help="jsonl, one record per wavefunction and pass")
     args = p.parse_args()
     if args.block_elements:
         gk.BLOCK_ELEMENTS = args.block_elements
     if args.block_max:
         gk.BLOCK_MAX = args.block_max
-    if args.chunk_pairs:
-        gk.MBIS_CHUNK_PAIRS = args.chunk_pairs
     device = args.device
     cuda = torch.device(device).type == "cuda"
     import numba
 
     print(f"device {gk.device_info(device)}; numba {numba.__version__}, {numba.get_num_threads()} threads; "
-          f"block elements {gk.BLOCK_ELEMENTS}, block max {gk.BLOCK_MAX}, chunk pairs {gk.MBIS_CHUNK_PAIRS}")
+          f"block elements {gk.BLOCK_ELEMENTS}, block max {gk.BLOCK_MAX}")
     split = {"primitives": 0.0, "to_host": 0.0}
     gk._primitives = _timed(gk._primitives, "primitives", device, split)
     gk._host = _timed(gk._host, "to_host", device, split)
@@ -141,7 +138,7 @@ def main():
             "job": os.path.basename(os.path.dirname(os.path.abspath(path))), "atoms": nat,
             "primitives": int(basis["ct"].shape[0]), "mos": int(basis["ct"].shape[1]),
             "numba_threads": numba.get_num_threads(), "block_elements": gk.BLOCK_ELEMENTS, "block_max": gk.BLOCK_MAX,
-            "chunk_pairs": gk.MBIS_CHUNK_PAIRS, **gk.device_info(device),
+            **gk.device_info(device),
         }
         for label, fn in passes.items():
             # compile, load the device copies, start the device

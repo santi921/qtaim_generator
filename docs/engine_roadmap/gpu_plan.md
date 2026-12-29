@@ -36,6 +36,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G-D3 | CPU- and GPU-produced records in one dataset | Allowed |
 | G-D4 | Where it is developed | Code and parity tests locally on the torch CPU device; CUDA parity and every timing on the NERSC A100s (the workstation A5000s have 1/32-1/64 FP64 rate and are in use) |
 | G-D5 | Framework | torch FP64 (already in the generator env locally and on NERSC, 2.11.0+cu130; Perlmutter driver 580.196.11). The numba route stays the default and the CPU route |
+| G-D6 | CUDA kernels (2026-12-28) | numba-cuda (`@cuda.jit`) for the kernels torch cannot express in one pass, starting with the MBIS map; kernels stay in Python next to the numba ones. CuPy RawKernel measured 27% faster on the map and needs no change to existing packages, but both clear what the node cap needs |
 
 ## Steps
 
@@ -44,6 +45,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G1 | `core/gpu_kernels.py`: torch versions of `orbital_values` and `density_derivatives` behind `QTAIM_GEN_DEVICE`; parity tests on the torch CPU device | local | 1e-12 relative against numba |
 | G2 | CUDA parity; block size and `GPU_MIN_POINTS`; host vs device time profile on the 10-job ladder (5-342 atoms) | NERSC, 1 A100, gpu_interactive | E on these kernels; whether the primitive build needs a fused CUDA kernel |
 | G3 | MBIS map (`_mbis_map_blocks`) on the device, with a fixed summation order so a run is reproducible on one device | local, then NERSC | 0 selection flips on the 113-job set; differences within P1b |
+| G3b | Fused MBIS map (numba-cuda) in the repo, replacing the torch map; plan below | local (simulator, idle A5000 for correctness), then NERSC | E_m of 130 or more on the 12-job ladder; the G3 gate (0 selection flips, differences within P1b) |
 | G4 | One GPU node (64 workers sharing 4 A100 through MPS) against one CPU node at 128 x 1, openac 440, full_set 1 | NERSC | go at 2x or more jobs per node-hour, no-go below 1x; in between the host-side profile decides |
 
 ## Design
@@ -65,6 +67,68 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
   device.
 - Tests run on the torch CPU device, so CI needs no GPU; `QTAIM_GEN_TEST_DEVICE=cuda` adds the
   same tests on a GPU.
+
+## Fused MBIS map: integration plan (G3b, approved 2026-12-28)
+
+The prototype (Results, "Fused MBIS map, prototype") moves into the repo behind the same switch.
+Nothing changes with the switch off.
+
+Code:
+
+- New module `core/gpu_mbis.py`, imported only when the switch names a CUDA device (it imports
+  `numba.cuda`, so the numba route and the torch CPU device never do). Module-level kernels
+  `_share`, `_pieces`, `_atom_sums` (the prototype's three); `_MbisLayout`, the device copy of a
+  pair list in both orders, cached per pair list and freed with it as `_MbisPairs` is now, the
+  weights refreshed when the density changes; `mbis_map(tmpden, pairs, amp, sig, dmax, device)`
+  with today's signature and return values.
+- Tensors stay torch-owned (one memory pool per worker, the device string keeps its meaning);
+  the kernels run on `cuda.as_cuda_array` views kept with the layout. A worker gets its GPU
+  through `CUDA_VISIBLE_DEVICES`; a `QTAIM_GEN_DEVICE` index other than the current device is an
+  error.
+- Piece length: pieces of 64 pairs in groups of 64 pieces, whatever the job size (the two-level
+  last sum removed the size dependence, see Results), so a job's bits depend only on its pair
+  list.
+- The layout's stable sort stays on the host (0.03-4.2 s once per pair list).
+- `charge_engine._mbis_cycle` sends the map to `gpu_mbis` only for a CUDA device.
+  `gpu_kernels.mbis_map` and `_MbisPairs` (the torch map, 6.2x) are removed: with
+  `QTAIM_GEN_DEVICE=cpu` the MBIS map runs on the numba route. [Q1]
+- The Jacobian (`_mbis_jac_blocks`) and the objective (`_mbis_logsum_all`) stay on the host; the
+  end-to-end run below measures what they leave of the MBIS share.
+- Provenance: `device_info` adds `"numba_cuda": version` for a CUDA device. No ENGINE_VERSION
+  entry (G-D2).
+- `pyproject.toml`: extra `gpu = ["torch", "numba-cuda[cu13]>=0.30", "cuda-bindings>=13.5,<14"]`
+  (the last pin because pip accepts 13.2 and cuda-core then fails at import).
+
+Tests:
+
+- `tests/test_gpu_mbis.py`, no GPU needed: a subprocess with `NUMBA_ENABLE_CUDASIM=1` runs the
+  three kernels on host arrays (10 x 170 grid, about 20,000 pairs; 0.6 s and 5.1e-15 against
+  `_mbis_map_blocks` in a trial) for 3 plain iterations at 1e-11, two piece lengths, a repeated
+  evaluation bit for bit. Skipped where numba-cuda is not installed. [Q3]
+- With `QTAIM_GEN_TEST_DEVICE=cuda`: the map tests that exist for the torch map (12 plain
+  iterations at 1e-11, bitwise repeat, weights swap, layout lifetime) on the fused route, and
+  `charge_engine.run` at full_set 0 and 1 through the switch.
+- The torch-map tests on the CPU device go with the torch map.
+- Numba route: `charge_engine.run` JSON byte-identical to trunk (a34ac4b) at full_set 0 and 1
+  with Fukui, as checked before; engine suites on the numba route and with `QTAIM_GEN_DEVICE=cpu`.
+
+Validation, one A100 job (gen0039_g shared, overlay venv [Q2]):
+
+- The tests on CUDA; `gpu_kernel_bench.py --passes none --mbis 8` on the 12-job ladder (gate:
+  E_m of 130 or more from the summed times, every evaluation repeating bit for bit).
+- `charge_engine.run` at full_set 1 on both routes for the G3 gate, which the torch map never
+  ran: 0 MBIS selection flips and charges within P1b on the 113-job set (wavefunctions copied to
+  NERSC scratch) or, if that is easier to stage, on the openac jobs already there.
+- From the same run, the MBIS step's time split per job: map evaluations, Jacobian, objective,
+  pair list, layout. That fixes how much of f_m = 0.42 the map is.
+
+Order: (1) module, dispatch, tests, local checks; (2) bench option and the A100 job; (3) results
+here. One commit per step, nothing pushed. After it: the fused primitive build (now the larger
+device term, 0.36 / 41.5 against 0.42 / 141), then G4.
+
+Answers (2026-12-28): [Q1] the torch MBIS map is removed; [Q2] NERSC stays on the overlay venv
+(`gpu_pilot/venv_cuda`) until G4 decides; [Q3] numba-cuda 0.30.4 is in the local `generator` env
+(cuda-bindings 13.5.1).
 
 ## Results
 
@@ -186,6 +250,54 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   fused CUDA kernel (one pass: exp, share and the partial sums per pair) is the way to an E_m of
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
+
+G3b, step 1 (2026-12-28; local, and NERSC job 64106292 for the piece length):
+
+- Piece length, prototype with a two-level last sum (numba-cuda only, the 12-job ladder, 6
+  evaluations per job, 11 min; `64106292.fused.jsonl`). ms per evaluation / cores replaced;
+  "a/64" is pieces of a pairs in groups of 64 pieces:
+
+  | job | atoms | pairs (M) | 64 | 64/64 | 128 | 128/64 | 256/64 | 512 | 512/64 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | PuNO5Cl3 | 10 | 1.1 | 0.87 / 34 | 0.65 / 46 | 0.85 / 35 | 0.75 / 39 | 1.00 / 30 | 1.56 / 19 | 1.54 / 19 |
+  | NpN6O18 | 25 | 3.5 | 1.18 / 70 | 0.67 / 122 | 1.01 / 81 | 0.78 / 106 | 1.03 / 80 | 1.63 / 50 | 1.57 / 52 |
+  | CmC16N8S8 | 38 | 9.1 | 2.52 / 86 | 1.24 / 174 | 1.56 / 139 | 1.05 / 207 | 1.26 / 172 | 1.89 / 114 | 1.80 / 120 |
+  | AmC27N2H42I | 73 | 23.8 | 5.06 / 96 | 2.63 / 185 | 4.23 / 115 | 3.01 / 162 | 2.68 / 182 | 2.55 / 191 | 2.36 / 207 |
+  | NpSi6C33H63 | 103 | 33.3 | 7.26 / 94 | 3.85 / 177 | 6.25 / 109 | 4.52 / 151 | 5.41 / 126 | 3.15 / 217 | 2.80 / 244 |
+  | UC72H60N3P6Se6 | 148 | 47.4 | 9.45 / 108 | 5.20 / 197 | 8.56 / 120 | 6.44 / 159 | 6.87 / 149 | 6.05 / 169 | 5.59 / 183 |
+  | UC84N3H114O9 | 211 | 76.5 | 14.00 / 108 | 8.42 / 180 | 13.33 / 114 | 10.54 / 144 | 11.91 / 127 | 12.94 / 117 | 12.26 / 124 |
+  | E_m from the summed times, 12 jobs | | | 97 | 177 | 112 | 150 | 140 | 153 | 165 |
+  | E_m min / median / max | | | 34 / 93 / 108 | 46 / 177 / 197 | 35 / 112 / 142 | 39 / 153 / 209 | 30 / 141 / 215 | 19 / 171 / 217 | 19 / 184 / 244 |
+
+  64/64 is kept: the best total and 168-197 on every job of 38 atoms and more. The same
+  settings moved by 10-15% between this job and 64104661 (128: 99 then 112; 512: 134 then 153).
+  All repeat bit for bit; largest difference against the numba route 1.6e-14.
+- `core/gpu_mbis.py` (kernels `_share`, `_pieces`, `_sums`; `_layout`; `_MbisLayout`;
+  `mbis_map`); `_mbis_cycle` sends the map there for a CUDA device only; the torch map is gone
+  from `gpu_kernels.py`; `device_info` records the numba-cuda version; extra `gpu` in
+  pyproject.toml. `scripts/perf/gpu_e2e_check.py`: `charge_engine.run` on both routes (selection,
+  differences by key, timings, the MBIS time split).
+- tests/test_gpu_mbis.py: the kernels under numba-cuda's simulator in a subprocess (about 7,000
+  pairs, 2 iterations, two piece lengths, a repeated evaluation; 7-18 s); the map stays on the
+  numba route for `QTAIM_GEN_DEVICE=cpu` (bitwise); with `QTAIM_GEN_TEST_DEVICE=cuda` the map
+  along 12 iterations, through the switch, with new weights, and the layout's lifetime.
+  `test_charge_engine_run_on_the_device` now also runs on the test device.
+- Local checks: tests/test_gpu_kernels.py + test_gpu_mbis.py 32 passed, 2 skipped without a GPU;
+  61 passed with `QTAIM_GEN_TEST_DEVICE=cuda` on an idle RTX A5000 (correctness only). Engine
+  suites on the numba route with both files: 148 passed, 2 skipped. `charge_engine.run` on the
+  numba route byte-identical to trunk (a34ac4b) at full_set 0 and 1 with Fukui on the two
+  fixtures, at 1 thread and at the default thread count. `gpu_e2e_check.py` on the two fixtures
+  (A5000): same selection and MBIS cycle counts (40 + 3, 71 + 4), mbis within 9.2e-14 e, every
+  other key within 1.6e-14.
+- Open, not from this step: the engine suites with `QTAIM_GEN_DEVICE=cpu` give 90 passed, 1
+  failed. `test_child_process_writes_what_the_in_process_run_writes` finds adch.json differing
+  at 1e-16 between the child and the in-process run when `test_qtaim_engine.py` or
+  `test_charge_engine.py` ran first in the same process. The same on the unmodified commits
+  1470f4b and 55c50f5, with or without numba-cuda installed; it passes alone, on the numba
+  route, and with OMP/MKL/OPENBLAS_NUM_THREADS=1. So on the torch CPU device the last digits
+  depend on torch's thread count, which the in-process run and the child do not share. The
+  suite passed (91) twice earlier the same day; why it did then is not known. The CUDA device is
+  not involved.
 
 Fused MBIS map, prototype (2026-12-28, NERSC job 64104661, one A100-SXM4-40GB, repo code at
 4fe75b1, 14 min; scratch script `data/engine_test_2026-12/gpu_pilot/fused_mbis.py`, records
