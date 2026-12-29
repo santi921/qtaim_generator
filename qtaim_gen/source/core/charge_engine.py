@@ -600,6 +600,17 @@ def _becke(pts, atcoords, rinv, aij, tol):
     return w
 
 
+def becke_column(pts, coords, rinv, aij, b):
+    """Atom b's normalized Becke weight at every point: column b of _becke; on a CUDA device
+    (core/gpu_mbis.py) it agrees with that within the BECKE_TOL cut."""
+    device = gpu_device(len(pts))
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_mbis
+
+        return gpu_mbis.becke_column(pts, coords, rinv, aij, BECKE_TOL, b, device)
+    return _becke(pts, coords, rinv, aij, BECKE_TOL)[:, b]
+
+
 @njit(parallel=True, cache=True)
 def _hirshfeld_mwfn(pts, atcoords, atnums, radpos, table, npts_of, cut_of):
     """Hirshfeld weights from Multiwfn's built-in radial densities, evaluated
@@ -2029,7 +2040,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
         for b in range(nat):
             pts = mgrid_pts + coords[b]
             rho, _ = density(pts, coords, basis, wfx)
-            td_m[b] = _becke(pts, coords, rinv, aij, BECKE_TOL)[:, b] * mgrid_wts * rho
+            td_m[b] = becke_column(pts, coords, rinv, aij, b) * mgrid_wts * rho
         mbis_mode = mbis_mode or MBIS_MODE
         selection = {}
         charge_rec, fuzzy_rec = {}, {}

@@ -13,6 +13,7 @@ no large temporaries and no scatter-add:
 
   _logterm the objective (charge_engine.mbis_objective): one thread per grid point, w ln(rho0)
            over every atom; _sums then adds each block of points in order
+  _becke_column  one atom's Becke weight at every point of a grid (charge_engine._becke)
   _jac_rows the Jacobian's sums (charge_engine._mbis_jac_blocks): one thread per point of a
            block fills a dense row over the model's shells; the sums over points are then
            one matrix product per block, added in block order
@@ -33,10 +34,10 @@ import weakref
 
 import numpy as np
 import torch
-from numba import cuda, float64, njit
+from numba import cuda, float64, int32, njit
 from numba.cuda.core import config as cuda_config
 
-from qtaim_gen.source.core.charge_engine import MBIS_DENCUT, MBIS_MAXSHELL
+from qtaim_gen.source.core.charge_engine import BECKE_FIRST, MBIS_DENCUT, MBIS_MAXSHELL
 
 # pairs per piece of an atom's pairs and pieces per group (one device thread sums a piece or a
 # group, so both stay short); 64 / 64 was the fastest of 64-512 on an A100 for 10-211 atoms
@@ -206,6 +207,89 @@ def _jac_rows(base, pptr, pj, pd, w, amp, sig, dmax, dmax_atom, shell_ptr, rows,
             rows[r, n + c] = f
             rows[r, 2 * n + c] = f * h
             rows[r, 3 * n + c] = fd * h
+
+
+@cuda.jit(device=True)
+def _becke_factor(mu, a):
+    if a != 0.0:
+        mu = mu + a * (1.0 - mu * mu)
+    t = 1.5 * mu - 0.5 * mu * mu * mu
+    t = 1.5 * t - 0.5 * t * t * t
+    t = 1.5 * t - 0.5 * t * t * t
+    return 0.5 * (1.0 - t)
+
+
+@cuda.jit
+def _becke_column(pts, atcoords, rinv, aij, tol, col, r, part, out):
+    """out[ip] = atom col's normalized Becke weight at point ip (charge_engine._becke, one
+    column). The BECKE_FIRST nearest atoms' factors go into every atom's product first, as
+    there; the atoms are then visited those nearest first and the rest in index order, with
+    the same cut (a product below tol * the largest so far is 0), so the weights agree
+    within the cut, about atoms * tol. r, part: work arrays (points, atoms)."""
+    ip = cuda.grid(1)
+    if ip >= out.shape[0]:
+        return
+    nat = atcoords.shape[0]
+    for j in range(nat):
+        dx = pts[ip, 0] - atcoords[j, 0]
+        dy = pts[ip, 1] - atcoords[j, 1]
+        dz = pts[ip, 2] - atcoords[j, 2]
+        r[ip, j] = math.sqrt(dx * dx + dy * dy + dz * dz)
+        part[ip, j] = 1.0
+    nf = min(BECKE_FIRST, nat)
+    first = cuda.local.array(BECKE_FIRST, int32)
+    for kk in range(nf):
+        best = -1
+        for j in range(nat):
+            taken = False
+            for q in range(kk):
+                if first[q] == j:
+                    taken = True
+            if not taken and (best < 0 or r[ip, j] < r[ip, best]):
+                best = j
+        first[kk] = best
+        rk = r[ip, best]
+        for j in range(nat):
+            if j != best:
+                part[ip, j] *= _becke_factor((r[ip, j] - rk) * rinv[best, j], aij[j, best])
+    pmax = 0.0
+    ptot = 0.0
+    pcol = 0.0
+    for jj in range(nat + nf):
+        if jj < nf:
+            j = first[jj]
+        else:
+            j = jj - nf
+            taken = False
+            for q in range(nf):
+                if first[q] == j:
+                    taken = True
+            if taken:
+                continue
+        pj = part[ip, j]
+        if pj < tol * pmax:
+            pj = 0.0
+        else:
+            rj = r[ip, j]
+            for k in range(nat):
+                if k == j:
+                    continue
+                taken = False
+                for q in range(nf):
+                    if first[q] == k:
+                        taken = True
+                if taken:
+                    continue
+                pj *= _becke_factor((rj - r[ip, k]) * rinv[j, k], aij[j, k])
+                if pj < tol * pmax:
+                    pj = 0.0
+                    break
+        ptot += pj
+        if pj > pmax:
+            pmax = pj
+        if j == col:
+            pcol = pj
+    out[ip] = pcol / ptot
 
 
 def _cut(ptr, size):
@@ -416,3 +500,19 @@ def mbis_jac_blocks(tmpden, pairs, mshell, amp, sig, dmax, jj, kk, device="cuda"
     t = lay.tensors
     prod, colsum, shell_ptr = _jacobian_sums(t["pptr"], t["pj"], t["pd"], lay.w, mshell, amp, sig, dmax)
     return _jacobian_blocks(prod, colsum, shell_ptr, mshell, jj, kk)
+
+
+def becke_column(pts, coords, rinv, aij, tol, col, device="cuda"):
+    """charge_engine._becke(pts, coords, rinv, aij, tol)[:, col] on a CUDA device."""
+    from qtaim_gen.source.core.gpu_kernels import _on_device
+
+    _check_device(device)
+    npts, nat = len(pts), len(coords)
+    p = torch.tensor(np.ascontiguousarray(pts), device=device)
+    work = torch.empty((2, npts, nat), dtype=torch.float64, device=device)
+    out = torch.empty(npts, dtype=torch.float64, device=device)
+    tables = [_on_device(a, device) for a in (coords, rinv, aij)]
+    _launch(_becke_column, npts, 128, *(cuda.as_cuda_array(t, sync=False) for t in (p, *tables)), tol, col,
+            *(cuda.as_cuda_array(t, sync=False) for t in (work[0], work[1], out)))
+    return out.cpu().numpy()
+

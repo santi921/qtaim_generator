@@ -22,7 +22,7 @@ from qtaim_gen.source.core import charge_engine as ce
 
 MBIS_PARTS = {"map": "_mbis_cycle", "jacobian": "_mbis_jacobian", "objective": "mbis_objective", "pairs": "mbis_pairs"}
 # counted only inside the MBIS step: run() calls these for other steps too
-MBIS_STEP_PARTS = {"density": "density", "becke": "_becke", "weights": "_hirshfeld_mwfn"}
+MBIS_STEP_PARTS = {"density": "density", "becke": "becke_column", "weights": "_hirshfeld_mwfn"}
 
 
 def _numbers(obj, path=()):

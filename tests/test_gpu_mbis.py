@@ -55,6 +55,23 @@ def _jac_reference(td, pairs, coords, mshell, pop, sig):
     return blocks, dg, jj, kk, amp, dmax
 
 
+def _becke_problem(nat=14, seed=1):
+    """A random cluster and points around it (far, near the nuclei, almost on them) with the
+    Becke tables: more atoms than BECKE_FIRST, so the cut loop runs."""
+    from qtaim_gen.source.core import charge_engine as ce
+
+    rng = np.random.default_rng(seed)
+    coords = np.zeros((0, 3))
+    while len(coords) < nat:
+        c = rng.uniform(-6, 6, 3)
+        if len(coords) == 0 or np.linalg.norm(coords - c, axis=1).min() > 1.5:
+            coords = np.vstack([coords, c])
+    rinv, aij = ce.becke_pair_tables(rng.choice([1, 6, 8, 17, 26, 92], nat), coords)
+    pts = np.vstack([rng.uniform(-14, 14, (300, 3)), coords[rng.integers(0, nat, 200)] + rng.normal(0, 0.3, (200, 3)),
+                     coords + 1e-3])
+    return pts, coords, rinv, aij, ce._becke(pts, coords, rinv, aij, ce.BECKE_TOL)
+
+
 def _close(new, ref):
     assert np.abs(new - ref).max() <= 1e-11 * np.abs(ref).max()
 
@@ -108,6 +125,13 @@ for elements in (4 * int(mshell.sum()) * 300, None):  # several blocks of rows, 
     new_b, new_d = gm._jacobian_blocks(*sums, mshell, jj, kk)
     t._close(new_b, ref_b)
     t._close(new_d, ref_d)
+for nat in (3, 14):
+    pts, bcoords, rinv, aij, ref = t._becke_problem(nat)
+    assert (ref == 0).any()
+    for col in range(0, nat, 4):
+        r, part, out = np.empty(ref.shape), np.empty(ref.shape), np.full(len(pts), np.nan)
+        gm._launch(gm._becke_column, len(pts), 128, pts, bcoords, rinv, aij, ce.BECKE_TOL, col, r, part, out)
+        assert np.abs(out - ref[:, col]).max() <= 1e-12
 print("simulated pairs", len(pairs[1]))
 """
 
@@ -117,7 +141,8 @@ def test_kernels_match_the_numba_route_under_the_simulator():
     a subprocess), along a plain iteration on a small grid: populations and width integrals
     within 1e-11 of the largest, repeated bit for bit, at two piece lengths; the objective
     within 1e-12 at the first guess and after the iteration; the Jacobian's sums within
-    1e-11 of the largest, in several blocks of rows and in one."""
+    1e-11 of the largest, in several blocks of rows and in one; a Becke weight column
+    within 1e-12 for 3 and 14 atoms."""
     tests = os.path.dirname(os.path.abspath(__file__))
     env = {k: v for k, v in os.environ.items() if k != "QTAIM_GEN_DEVICE"}
     env.update(NUMBA_ENABLE_CUDASIM="1", CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.path.dirname(tests))
@@ -223,3 +248,22 @@ def test_map_matches_the_numba_route_on_the_device(name, monkeypatch):
     del pairs
     gc.collect()
     assert key not in gm._LAYOUTS
+
+
+@on_cuda
+def test_becke_column_matches_the_numba_route_on_the_device(monkeypatch):
+    from qtaim_gen.source.core import charge_engine as ce
+    from qtaim_gen.source.core import gpu_mbis as gm
+
+    pts, coords, rinv, aij, ref = _becke_problem(14)
+    pts = np.tile(pts, (5, 1))  # above GPU_MIN_POINTS
+    ref = np.tile(ref, (5, 1))
+    for col in (0, 7, 13):
+        new = gm.becke_column(pts, coords, rinv, aij, ce.BECKE_TOL, col, DEVICE)
+        assert np.array_equal(new, gm.becke_column(pts, coords, rinv, aij, ce.BECKE_TOL, col, DEVICE))
+        assert np.abs(new - ref[:, col]).max() <= 1e-12
+    monkeypatch.setenv("QTAIM_GEN_DEVICE", DEVICE)
+    assert np.array_equal(ce.becke_column(pts, coords, rinv, aij, 7), gm.becke_column(pts, coords, rinv, aij, ce.BECKE_TOL, 7, DEVICE))
+    monkeypatch.delenv("QTAIM_GEN_DEVICE")
+    assert np.array_equal(ce.becke_column(pts, coords, rinv, aij, 7), ref[:, 7])
+
