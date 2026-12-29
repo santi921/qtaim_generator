@@ -37,6 +37,9 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G-D4 | Where it is developed | Code and parity tests locally on the torch CPU device; CUDA parity and every timing on the NERSC A100s (the workstation A5000s have 1/32-1/64 FP64 rate and are in use) |
 | G-D5 | Framework | torch FP64 (already in the generator env locally and on NERSC, 2.11.0+cu130; Perlmutter driver 580.196.11). The numba route stays the default and the CPU route |
 | G-D6 | CUDA kernels (2026-12-28) | numba-cuda (`@cuda.jit`) for the kernels torch cannot express in one pass, starting with the MBIS map; kernels stay in Python next to the numba ones. CuPy RawKernel measured 27% faster on the map and needs no change to existing packages, but both clear what the node cap needs |
+| G-D7 | Near-tied MBIS fixed points (2026-12-29) | Accepted as is. A default fit with two fixed points whose objectives differ by less than `MBIS_TIE_REL` can land on either, by machine as well as by route (PuNO5Cl3 spin 1 TPSS: 3.1e-4 e on Pu, numba on the NERSC EPYC against numba on the workstation and the device route). No change to the selection rule |
+| G-D8 | torch CPU device (2026-12-29) | Runs on one torch thread (`gpu_kernels._primitive_blocks`): its last digits depend on the thread count, which made a child process and an in-process run differ at 1e-16 |
+| G-D9 | Order after G3b (2026-12-29) | The host remainder of the MBIS step (step G3c) before the fused primitive build: the cap 0.5 / (1 - f) binds, not the device term |
 
 ## Steps
 
@@ -46,6 +49,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G2 | CUDA parity; block size and `GPU_MIN_POINTS`; host vs device time profile on the 10-job ladder (5-342 atoms) | NERSC, 1 A100, gpu_interactive | E on these kernels; whether the primitive build needs a fused CUDA kernel |
 | G3 | MBIS map (`_mbis_map_blocks`) on the device, with a fixed summation order so a run is reproducible on one device | local, then NERSC | 0 selection flips on the 113-job set; differences within P1b |
 | G3b | Fused MBIS map (numba-cuda) in the repo, replacing the torch map; plan below | local (simulator, idle A5000 for correctness), then NERSC | E_m of 130 or more on the 12-job ladder; the G3 gate (0 selection flips, differences within P1b) |
+| G3c | Host remainder of the MBIS step on the device route: layout build, objective, Jacobian, then by measurement the pair list and the Becke weights; plan below | local (simulator, idle A5000 for correctness), then NERSC | MBIS step on the 121-job set at 380 s or less (504 s now); 0 selection flips, charges within P1b |
 | G4 | One GPU node (64 workers sharing 4 A100 through MPS) against one CPU node at 128 x 1, openac 440, full_set 1 | NERSC | go at 2x or more jobs per node-hour, no-go below 1x; in between the host-side profile decides |
 
 ## Design
@@ -129,6 +133,78 @@ device term, 0.36 / 41.5 against 0.42 / 141), then G4.
 Answers (2026-12-28): [Q1] the torch MBIS map is removed; [Q2] NERSC stays on the overlay venv
 (`gpu_pilot/venv_cuda`) until G4 decides; [Q3] numba-cuda 0.30.4 is in the local `generator` env
 (cuda-bindings 13.5.1).
+
+## MBIS step host remainder: plan (G3c, approved 2026-12-29)
+
+What is left on the host in the MBIS step once the map is on the device (job 64109500, 121 jobs,
+504 s): layout build 42 s, Jacobian 105 s, objective 44 s, pair list 14 s, and 157 s the run did
+not split. A profile of the 103-atom ladder job on the workstation (results below) splits that
+last part: the Becke weights on the MBIS grid are its largest host item (7.2 s of a 33.5 s
+step), then the fuzzy integration's Hirshfeld-type weights (2.8 s); the rest of it is the
+density on the MBIS grid, already a device pass.
+
+Steps, each behind the existing `QTAIM_GEN_DEVICE` switch; the numba route is not touched:
+
+| step | what | how | value class |
+|---|---|---|---|
+| H0 | Timing split | `gpu_e2e_check.py` also times, inside the MBIS step, the MBIS-grid density, the Becke weights and the fuzzy integration weights | none (script only) |
+| H1 | Layout build | `gpu_mbis._layout`: one serial numba pass (counting sort by atom over the pairs in point order) in place of the stable argsort, the point-index repeat and the two gathers. Same arrays bit for bit | the map is unchanged, bitwise |
+| H2 | Objective | `gpu_mbis.mbis_objective`: a `@cuda.jit` kernel, one thread per point, with the loop of `_mbis_logsum_all` (every atom, the dmax tests, the `MBIS_DENCUT` cut) writing w ln(rho0) per point; `_sums` adds each 4096-point block in point order and the host adds the blocks, the numba route's order. Dispatch in `charge_engine.mbis_objective`, CUDA devices only. The weights tensor is the layout's | roundoff (P1): about 1e-15 relative, against a tie band of 1e-8 |
+| H3 | Jacobian | Prototype first (scratch, like the fused map), then `gpu_mbis.mbis_jac_blocks` with the outputs of `_mbis_jac_blocks` (`blocks`, `dg`). Per block of points a kernel, one thread per point, fills four dense row blocks over the live shells (f, d f, f / w, f h / w); the sums over points are then one matrix product per block, [f, d f]^T [f / w, f h / w], added in block order, and `dg` is the column sums. `_mbis_jacobian_matrix` reads the atom pairs it needs from the dense result (entries of atom pairs out of reach are exact zeros) and is otherwise unchanged; the sparse LU stays on the host | roundoff in J, which only steers the chord iteration: P1b (the cycle count already differs on 44 of 121 jobs) |
+| H4 | Pair list | Count kernel, cumulative sum, fill kernel on the device, pairs downloaded so every host consumer is unchanged. Only if the A100 run after H1-H3 shows it above 5% of the MBIS step (3% now) | roundoff (P1) in the distances; a pair exactly at the cutoff can differ |
+| H5 | Becke weights | `_becke` as a kernel, one thread per point (distances, nearest-first order, the 5 nearest as now, then the cut loop), returning one column for the MBIS grid and the full matrix for the main grid. Also serves the run's becke step (117 of 1548 s). Taken if H0's A100 numbers confirm it is the largest host item [Q1] | roundoff (P1); the cut is at `BECKE_TOL` 1e-14 |
+
+Why these designs:
+
+- Layout: measured on the workstation at 33 M pairs (103 atoms): argsort 1.69 s, gathers 0.45 s,
+  repeat and counts 0.06 s; the counting sort 0.20 s with identical arrays; the upload of the
+  five arrays (0.81 GB) 0.05 s. A stable sort on the device takes 0.02 s but needs 1.07 GB more
+  at its peak (32 bytes per pair, 2.4 GB at 211 atoms against the map's 1.95 GB), which 16
+  workers on one A100 cannot afford. So the sort stays on the host [Q2].
+- Objective: no pair list and no reduction across threads except the last sum, so it is the
+  map's `_share` kernel with a different inner loop.
+- Jacobian: its sums are a scatter into (atom pair, shell pair) from every point, which has no
+  fixed order on a GPU without a sort. Dense rows turn the scatter into a matrix product, whose
+  order is fixed. Cost [I]: points x (2 n)^2 with n the live shells (153 for the 103-atom job,
+  312 for the 211-atom one), 1.5e11 and 1.4e12 multiply-adds, under a second on an A100; one
+  block of 4096 points holds 4 x 4096 x n doubles (20-40 MB). The numba loop skips the terms
+  below the cut, so it does less arithmetic, but serially: 4.4 s at 103 atoms on the EPYC. The
+  prototype checks the time, that a repeat is bit for bit, and the peak memory.
+- A thread per (atom, piece) as in the map was ruled out for the Jacobian: each thread would
+  need a partial per partner atom ([I] about 900 bytes per pair at the map's piece length,
+  with 50 partner atoms).
+
+Tests (no GPU needed unless noted):
+
+- Layout: the arrays equal the argsort construction on both fixtures and on a pair list with
+  empty points and an atom without pairs.
+- Objective and Jacobian kernels under the numba-cuda simulator (the Jacobian's product in
+  numpy) against `mbis_objective` and `_mbis_jac_blocks`: 1e-12 relative for the objective,
+  1e-11 of the largest entry for `blocks` and `dg`, zeros where the numba route has no atom
+  pair.
+- With `QTAIM_GEN_TEST_DEVICE=cuda`: the same on the device, each repeated bit for bit, and
+  `charge_engine.run` through the switch.
+- Numba route: `charge_engine.run` JSON byte-identical to trunk (a34ac4b) at full_set 0 and 1
+  with Fukui; the engine suites on the numba route and with `QTAIM_GEN_DEVICE=cpu`.
+
+Validation, A100 jobs (gen0039_g shared, overlay venv):
+
+- Job 1 (after H0-H2 and the Jacobian prototype): the tests on CUDA; objective and Jacobian
+  per call on the 12-job ladder against numba at 1 thread (new `gpu_kernel_bench.py` modes);
+  the Jacobian prototype's time, repeat and memory; `gpu_e2e_check.py` on the 121 jobs with the
+  H0 split.
+- Job 2 (after H3, and H4 / H5 if taken): the same checks on the final code.
+- Gate: MBIS step on the 121-job set at 380 s or less on the device route (504 s now; [I]
+  layout 42 to 6, objective 44 to 4, Jacobian 105 to 20 gives 343); 0 MBIS selection flips;
+  mbis charges within P1b apart from the job of G-D7; every new kernel repeats bit for bit.
+
+Order: H0 and H1; H2; the Jacobian prototype; job 1; H3; then H4 and H5 as the numbers say;
+job 2; results here. One commit per step, nothing pushed. After it: the fused primitive build,
+then G4.
+
+Answers (2026-12-29): [Q1] the Becke weights (H5) are taken into this step if job 1 confirms
+they are the largest host item; [Q2] the layout sort stays on the host (counting sort); [Q3]
+the pair list (H4) only if it is above 5% of the step.
 
 ## Results
 
@@ -250,6 +326,24 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   fused CUDA kernel (one pass: exp, share and the partial sums per pair) is the way to an E_m of
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
+
+G3c, grounding for the plan (2026-12-29, workstation; host times are indicative, the device is
+an A5000):
+
+- `QTAIM_GEN_DEVICE=cpu`: the engine suites failed 1 of 91
+  (`test_child_process_writes_what_the_in_process_run_writes`, adch.json at 1e-16) whenever
+  test_charge_engine.py or test_qtaim_engine.py ran first in the process. With the CPU device on
+  one torch thread (G-D8) test_charge_engine.py + test_engine_subprocess.py go from that
+  failure to 64 passed; the five engine suites: 91 passed with `QTAIM_GEN_DEVICE=cpu` and 91 on
+  the numba route; the two GPU test files without a GPU: 32 passed, 2 skipped.
+- MBIS step of the 103-atom ladder job (NpSi6C33H63) on the device route, 1 host thread, 33.5 s
+  (mbis_charge 27.5, mbis_fuzzy 6.0), by function: density on the MBIS grid 9.7 s (103 calls,
+  device pass); `_becke` 7.2 s (103 calls); map 7.8 s (205 calls), of it layout 3.6 s (`_layout`
+  3.4 s) and kernel launches 0.4 s; `_hirshfeld_mwfn` 2.8 s (103 calls, fuzzy integration);
+  Jacobian 2.5 s (1 call, all of it `_mbis_jac_blocks`); objective 2.2 s (3 calls); pair list
+  1.2 s (2 calls).
+- Layout build at 33 M pairs, 103 atoms, synthetic pair list (scratch `layout_bench.py`): see
+  the plan; the counting sort gives the argsort construction's arrays exactly.
 
 G3b, step 2: validation on the A100 (2026-12-28, NERSC job 64109500, gen0039_g shared QOS, one
 A100-SXM4-40GB, code at 8b09059, overlay venv, 1 h 24 min; follow-up job 64118064, 10 min;
