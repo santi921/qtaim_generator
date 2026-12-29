@@ -280,7 +280,7 @@ def _parsl_script(name: str) -> str:
     return local if os.path.exists(local) else (shutil.which(name) or name)
 
 
-def local_process_config(n_workers: int, threads_per_worker: int = 1) -> Config:
+def local_process_config(n_workers: int, threads_per_worker: int = 1, device: str | None = None) -> Config:
     """Parsl config for one node: n_workers worker processes on a LocalProvider, each
     pinned to its own block of cores (cpu_affinity="block") and running one folder at a
     time with threads_per_worker numba threads and single-threaded BLAS. The workers are
@@ -293,6 +293,11 @@ def local_process_config(n_workers: int, threads_per_worker: int = 1) -> Config:
 
     n_workers is capped at the CPUs this process may run on: parsl's block affinity gives
     every worker at least one core and stops every worker when there are more workers.
+
+    device: the engines' QTAIM_GEN_DEVICE in every worker (e.g. "cuda"; None: the numba
+    route). For a CUDA device the workers are spread over the node's GPUs in equal contiguous
+    blocks (parsl sets each worker's CUDA_VISIBLE_DEVICES; workers sharing a GPU need MPS
+    started on the node to run side by side).
     """
     avail = len(os.sched_getaffinity(0))
     if n_workers > avail:
@@ -302,6 +307,12 @@ def local_process_config(n_workers: int, threads_per_worker: int = 1) -> Config:
         print(f"local_process_config: {n_workers} workers x {threads_per_worker} threads on {avail} CPUs "
               "(oversubscribed)")
     env = f"export NUMBA_NUM_THREADS={threads_per_worker} OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; "
+    if device:
+        env += f"export QTAIM_GEN_DEVICE={device}; "
+    else:
+        # a device set in the submitting shell must not reach the workers of a numba-route run
+        env += "unset QTAIM_GEN_DEVICE; "
+    accelerators = n_workers if device and device.startswith("cuda") else ()
     launch = DEFAULT_LAUNCH_CMD.replace("process_worker_pool.py",
                                         f"{sys.executable} {_parsl_script('process_worker_pool.py')}", 1)
     return Config(
@@ -311,6 +322,7 @@ def local_process_config(n_workers: int, threads_per_worker: int = 1) -> Config:
                 label="local_process",
                 max_workers_per_node=n_workers,
                 cpu_affinity="block",
+                available_accelerators=accelerators,
                 prefetch_capacity=0,
                 address="127.0.0.1",
                 launch_cmd=launch,

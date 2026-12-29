@@ -44,13 +44,48 @@ def _on_device(array, device):
     return t
 
 
+FALLBACKS = {}  # device function name -> calls that ran out of device memory since release()
+
+
+def on_device(fn, *args):
+    """fn(*args), a device function, or None when the device runs out of memory: the cached
+    device memory is released, the call is counted, and the caller takes the numba route (the
+    same values within the accepted classes). That function then stays on the numba route
+    until release(), so a fit of thousands of calls does not retry each one."""
+    name = fn.__name__
+    if name in FALLBACKS:
+        return None
+    try:
+        return fn(*args)
+    except RuntimeError as e:
+        # torch.OutOfMemoryError, or a CUDA error that names it
+        if not isinstance(e, torch.OutOfMemoryError) and "out of memory" not in str(e).lower():
+            raise
+    FALLBACKS[name] = FALLBACKS.get(name, 0) + 1
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return None
+
+
+def release():
+    """Between job folders: forget the functions an out-of-memory sent to the numba route and
+    give torch's cached device memory back, so the workers sharing a GPU do not each hold
+    their largest job's pool."""
+    FALLBACKS.clear()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
 def device_info(device):
-    """What an engine records in its _meta when it ran with this device."""
+    """What an engine records in its _meta when it ran with this device; "out_of_memory":
+    the device functions that fell back to the numba route in this job folder so far."""
     dev = torch.device(device)
     info = {"device": str(dev), "torch": torch.__version__}
     if dev.type == "cuda":
         info["name"] = torch.cuda.get_device_name(dev)
         info["numba_cuda"] = importlib.metadata.version("numba-cuda")  # the MBIS map (core/gpu_mbis.py)
+    if FALLBACKS:
+        info["out_of_memory"] = sorted(FALLBACKS)
     return info
 
 

@@ -330,3 +330,19 @@ def test_local_process_config_caps_workers_at_available_cpus(monkeypatch, capsys
     assert "8 workers requested, 4 CPUs available; using 4" in capsys.readouterr().out
     ex = parsl_configs.local_process_config(n_workers=4, threads_per_worker=2).executors[0]
     assert ex.max_workers_per_node == 4 and "oversubscribed" in capsys.readouterr().out
+
+
+def test_local_process_config_sets_the_device_for_the_workers(monkeypatch):
+    """--device: QTAIM_GEN_DEVICE in the workers' environment and, for a CUDA device, one
+    accelerator slot per worker (parsl spreads them over the node's GPUs); without it the
+    numba route, whatever the submitting shell has set."""
+    from qtaim_gen.source.utils import parsl_configs
+
+    monkeypatch.setattr(parsl_configs.os, "sched_getaffinity", lambda pid: set(range(8)))
+    ex = parsl_configs.local_process_config(n_workers=8, device="cuda").executors[0]
+    assert ex.available_accelerators == [str(i) for i in range(8)] and ex.max_workers_per_node == 8
+    assert "export QTAIM_GEN_DEVICE=cuda;" in ex.provider.worker_init
+    ex = parsl_configs.local_process_config(n_workers=8).executors[0]
+    assert list(ex.available_accelerators) == [] and "unset QTAIM_GEN_DEVICE;" in ex.provider.worker_init
+    ex = parsl_configs.local_process_config(n_workers=8, device="cpu").executors[0]
+    assert list(ex.available_accelerators) == [] and "export QTAIM_GEN_DEVICE=cpu;" in ex.provider.worker_init

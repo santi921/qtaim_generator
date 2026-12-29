@@ -239,3 +239,44 @@ def test_charge_engine_run_on_the_device(name, full_set, device, monkeypatch):
             assert v == pytest.approx(r, abs=1e-6 if str(key[0]).startswith("mbis") else 1e-9, nan_ok=True), key
         else:
             assert v == r, key
+
+
+def test_out_of_device_memory_falls_back_to_the_numba_route(monkeypatch):
+    """A device call that runs out of memory gives the numba route's result, is counted in the
+    device metadata, and its function stays on the numba route until release(); another
+    error is raised."""
+    import torch
+
+    from qtaim_gen.source.core import charge_engine as ce
+    from qtaim_gen.source.core import gpu_kernels as gk
+
+    wfx, basis, pts = _load(NAMES[0])
+    assert len(pts) >= ce.GPU_MIN_POINTS
+    ref = ce.orbital_values(pts, wfx["coords"], basis)
+    calls = []
+
+    def orbital_values(*args):
+        calls.append(1)
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(gk, "orbital_values", orbital_values)
+    monkeypatch.setenv("QTAIM_GEN_DEVICE", "cpu")
+    gk.release()
+    try:
+        assert np.array_equal(ce.orbital_values(pts, wfx["coords"], basis), ref)
+        assert np.array_equal(ce.orbital_values(pts, wfx["coords"], basis), ref)
+        assert len(calls) == 1 and gk.FALLBACKS == {"orbital_values": 1}
+        assert gk.device_info("cpu")["out_of_memory"] == ["orbital_values"]
+        rho, _, _, _ = ce.density_pass(pts, wfx["coords"], basis, wfx)  # other device functions still run
+        _close(rho, ce.density(pts, wfx["coords"], basis, wfx, phi2=ref**2)[0])
+        gk.release()
+        assert not gk.FALLBACKS and "out_of_memory" not in gk.device_info("cpu")
+
+        def orbital_values(*args):  # noqa: F811
+            raise RuntimeError("another failure")
+
+        monkeypatch.setattr(gk, "orbital_values", orbital_values)
+        with pytest.raises(RuntimeError, match="another failure"):
+            ce.orbital_values(pts, wfx["coords"], basis)
+    finally:
+        gk.release()

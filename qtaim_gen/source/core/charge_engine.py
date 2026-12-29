@@ -294,7 +294,9 @@ GPU_MIN_POINTS = 2048  # calls on fewer points stay on the numba route (per-call
 def gpu_device(npts):
     """The torch device orbital_values and density_derivatives use for a call on npts points
     (core/gpu_kernels.py, roundoff-level against the numba route), None for the numba route:
-    the environment variable QTAIM_GEN_DEVICE (e.g. cuda), which the runner sets per worker."""
+    the environment variable QTAIM_GEN_DEVICE (e.g. cuda), which the runner sets per worker
+    (--device). A device call that runs out of device memory falls back to the numba route
+    (gpu_kernels.on_device)."""
     device = os.environ.get("QTAIM_GEN_DEVICE")
     return device if device and npts >= GPU_MIN_POINTS else None
 
@@ -325,7 +327,9 @@ def orbital_values(pts, coords, basis, block=512, cts=()):
     if device:
         from qtaim_gen.source.core import gpu_kernels
 
-        return gpu_kernels.orbital_values(pts, coords, basis, cts, device)
+        out = gpu_kernels.on_device(gpu_kernels.orbital_values, pts, coords, basis, cts, device)
+        if out is not None:
+            return out
     ct = basis["ct"]
     out = np.empty((len(pts), ct.shape[1]))
     extra = [np.empty((len(pts), c.shape[1])) for c in cts]
@@ -507,12 +511,14 @@ def density_pass(pts, coords, basis, wfx, cols=None, cts=()):
     if device:
         from qtaim_gen.source.core import gpu_kernels
 
-        (rho_a, rho_b), phi2, extra = gpu_kernels.orbital_products(
-            pts, coords, basis, (basis["occ_a"], basis["occ_b"]), cols, cts, device)
-        rho = rho_a + rho_b
-        if len(wfx["edf_center"]):
-            rho += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
-        return rho, rho_a - rho_b, phi2, extra
+        out = gpu_kernels.on_device(gpu_kernels.orbital_products, pts, coords, basis,
+                                    (basis["occ_a"], basis["occ_b"]), cols, cts, device)
+        if out is not None:
+            (rho_a, rho_b), phi2, extra = out
+            rho = rho_a + rho_b
+            if len(wfx["edf_center"]):
+                rho += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
+            return rho, rho_a - rho_b, phi2, extra
     res = orbital_values(pts, coords, basis, cts=cts)
     phi2 = (res[0] if cts else res) ** 2
     rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
@@ -605,9 +611,11 @@ def becke_column(pts, coords, rinv, aij, b):
     (core/gpu_mbis.py) it agrees with that within the BECKE_TOL cut."""
     device = gpu_device(len(pts))
     if device and device.startswith("cuda"):
-        from qtaim_gen.source.core import gpu_mbis
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
 
-        return gpu_mbis.becke_column(pts, coords, rinv, aij, BECKE_TOL, b, device)
+        out = gpu_kernels.on_device(gpu_mbis.becke_column, pts, coords, rinv, aij, BECKE_TOL, b, device)
+        if out is not None:
+            return out
     return _becke(pts, coords, rinv, aij, BECKE_TOL)[:, b]
 
 
@@ -846,9 +854,11 @@ def _mbis_cycle(tmpden, pairs, mshell, pop, sig, block=4096):
     amp, dmax, dmax_atom = _mbis_amp_dmax(mshell, pop, sig)
     device = gpu_device(len(pj))
     if device and device.startswith("cuda"):
-        from qtaim_gen.source.core import gpu_mbis
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
 
-        return gpu_mbis.mbis_map(tmpden, pairs, amp, sig, dmax, device)
+        out = gpu_kernels.on_device(gpu_mbis.mbis_map, tmpden, pairs, amp, sig, dmax, device)
+        if out is not None:
+            return out
     ppop, psig = _mbis_map_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, block,
                                   maxpairs * MBIS_MAXSHELL)
     return ppop.sum(axis=0), psig.sum(axis=0)
@@ -1109,10 +1119,13 @@ def _mbis_jacobian_matrix(tmpden, pairs, coords, mshell, pop, sig):
     pair_id = np.full((nat, nat), -1, dtype=np.int64)
     pair_id[jj, kk] = np.arange(len(jj))
     device = gpu_device(len(pj))
+    out = None
     if device and device.startswith("cuda"):
-        from qtaim_gen.source.core import gpu_mbis
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
 
-        blocks, dg = gpu_mbis.mbis_jac_blocks(tmpden, pairs, mshell, amp, sig, dmax, jj, kk, device)
+        out = gpu_kernels.on_device(gpu_mbis.mbis_jac_blocks, tmpden, pairs, mshell, amp, sig, dmax, jj, kk, device)
+    if out is not None:
+        blocks, dg = out
     else:
         blocks, dg = _mbis_jac_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, pair_id, len(jj),
                                       maxpairs * MBIS_MAXSHELL)
@@ -1429,9 +1442,12 @@ def mbis_objective(grel, coords, tmpden, atnums, mshell, pop, sig, block=4096):
     dmax_atom2 = np.where(dmax_atom < 0, -1.0, dmax_atom**2)
     device = gpu_device(tmpden.size)
     if device and device.startswith("cuda"):
-        from qtaim_gen.source.core import gpu_mbis
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
 
-        return gpu_mbis.mbis_objective(grel, coords, tmpden, amp, sig, dmax, dmax_atom2, block, device)
+        out = gpu_kernels.on_device(gpu_mbis.mbis_objective, grel, coords, tmpden, amp, sig, dmax, dmax_atom2,
+                                    block, device)
+        if out is not None:
+            return out
     return float(_mbis_logsum_all(grel, coords, tmpden, mshell, amp, sig, dmax, dmax_atom2, block).sum())
 
 

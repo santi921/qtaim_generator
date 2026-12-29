@@ -141,8 +141,10 @@ def density_derivatives(pts, wfx, basis, block=DERIV_BLOCK, hessian=True, elf_on
     if device:
         from qtaim_gen.source.core import gpu_kernels
 
-        return gpu_kernels.density_derivatives(pts, wfx, basis, hessian, elf_only,
-                                               phi2 if phi2_cols is None else phi2_cols, cts, extras, device)
+        out = gpu_kernels.on_device(gpu_kernels.density_derivatives, pts, wfx, basis, hessian, elf_only,
+                                    phi2 if phi2_cols is None else phi2_cols, cts, extras, device)
+        if out is not None:
+            return out
     coords = wfx["coords"]
     ct, occ = basis["ct"], basis["occ"]
     dspin = basis["occ_a"] - basis["occ_b"]

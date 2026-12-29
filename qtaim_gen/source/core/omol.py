@@ -2283,6 +2283,7 @@ def _run_engines(
                 _run_surface_engine(folder, n_threads=n_threads, logger=logger, restart=restart, full_set=full_set)
         finally:
             _release_wfx()
+            _release_device()
         if not ddec6:
             return
         # DDEC6's density grids are the likeliest step to be killed for memory, which in this
@@ -2639,6 +2640,15 @@ def _wfx_cached(wf_path: str) -> bool:
 def _release_wfx() -> None:
     """Drop this thread's shared wfx (a large job's coefficients are held twice)."""
     _loaded_wfx.key = _loaded_wfx.value = None
+
+
+def _release_device() -> None:
+    """On the device route (QTAIM_GEN_DEVICE), give the folder's cached device memory back
+    before the worker takes its next folder (gpu_kernels.release)."""
+    if os.environ.get("QTAIM_GEN_DEVICE"):
+        from qtaim_gen.source.core import gpu_kernels
+
+        gpu_kernels.release()
 
 
 def _wavefunction_present(folder: str) -> bool:
