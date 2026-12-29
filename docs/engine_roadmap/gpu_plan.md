@@ -469,6 +469,11 @@ G4, N1-N5 and S1 (2026-12-29; local, and NERSC probe jobs 64157538 and 64157539;
   needs the same.
 - S2 submitted: 64157656 (MPS) and 64157659 (no MPS), quarter node, 16 workers on one A100,
   the first 110 jobs of the list, full_set 1.
+- Decision (2026-12-29): the CPU reference of S3 runs one worker per physical core
+  (`PIN=1` in `throughput_nersc.slurm`, 255a62e), so it is not comparable with the perf plan's
+  earlier 128 x 1 runs. Submitted ahead of S2's result, since it does not depend on it: job
+  64168426 (m4292, whole CPU node, 128 x 1 pinned, openac 440, full_set 1, tree
+  `actinide_test/g4cpu_128x1`).
 
 G3d, F0: fused primitive build prototype (2026-12-29, NERSC job 64154925, one A100-SXM4-40GB,
 code at a4a5f0e with the scratch kernel `prim_proto.py` swapped in for `gpu_kernels._primitives`,
