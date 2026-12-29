@@ -37,7 +37,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G-D4 | Where it is developed | Code and parity tests locally on the torch CPU device; CUDA parity and every timing on the NERSC A100s (the workstation A5000s have 1/32-1/64 FP64 rate and are in use) |
 | G-D5 | Framework | torch FP64 (already in the generator env locally and on NERSC, 2.11.0+cu130; Perlmutter driver 580.196.11). The numba route stays the default and the CPU route |
 | G-D6 | CUDA kernels (2026-12-28) | numba-cuda (`@cuda.jit`) for the kernels torch cannot express in one pass, starting with the MBIS map; kernels stay in Python next to the numba ones. CuPy RawKernel measured 27% faster on the map and needs no change to existing packages, but both clear what the node cap needs |
-| G-D7 | Near-tied MBIS fixed points (2026-12-29) | Accepted as is. A default fit with two fixed points whose objectives differ by less than `MBIS_TIE_REL` can land on either, by machine as well as by route (PuNO5Cl3 spin 1 TPSS: 3.1e-4 e on Pu, numba on the NERSC EPYC against numba on the workstation and the device route). No change to the selection rule |
+| G-D7 | Near-tied MBIS fixed points (2026-12-29) | Accepted as is. A default fit with two fixed points whose objectives differ by less than `MBIS_TIE_REL` can land on either, by machine as well as by route (PuNO5Cl3 spin 1 TPSS: 3.1e-4 e on Pu, numba on the NERSC EPYC against numba on the workstation and the device route). No change to the selection rule. 2026-12-29: the same holds for the fuzzy refit (NpN6O18 spin 2 WB97M-V TZVPP, mbis_fuzzy_density 9.4e-6 e), where the two fixed points come from a jump of the map at the `MBIS_DENCUT` cutoff (G3c results) |
 | G-D8 | torch CPU device (2026-12-29) | Runs on one torch thread (`gpu_kernels._primitive_blocks`): its last digits depend on the thread count, which made a child process and an in-process run differ at 1e-16 |
 | G-D9 | Order after G3b (2026-12-29) | The host remainder of the MBIS step (step G3c) before the fused primitive build: the cap 0.5 / (1 - f) binds, not the device term |
 
@@ -50,6 +50,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G3 | MBIS map (`_mbis_map_blocks`) on the device, with a fixed summation order so a run is reproducible on one device | local, then NERSC | 0 selection flips on the 113-job set; differences within P1b |
 | G3b | Fused MBIS map (numba-cuda) in the repo, replacing the torch map; plan below | local (simulator, idle A5000 for correctness), then NERSC | E_m of 130 or more on the 12-job ladder; the G3 gate (0 selection flips, differences within P1b) |
 | G3c | Host remainder of the MBIS step on the device route: layout build, objective, Jacobian, then by measurement the pair list and the Becke weights; plan below | local (simulator, idle A5000 for correctness), then NERSC | MBIS step on the 121-job set at 380 s or less (504 s now); 0 selection flips, charges within P1b |
+| G3d | Fused primitive build: the primitive values and derivatives of a block in one numba-cuda kernel instead of about 60 torch operations; plan below | local (simulator, idle A5000 for correctness), then NERSC | elf pass at 55 cores or more per A100 on the 12-job ladder (41.5 now); values within the current tolerances |
 | G4 | One GPU node (64 workers sharing 4 A100 through MPS) against one CPU node at 128 x 1, openac 440, full_set 1 | NERSC | go at 2x or more jobs per node-hour, no-go below 1x; in between the host-side profile decides |
 
 ## Design
@@ -205,6 +206,69 @@ then G4.
 Answers (2026-12-29): [Q1] the Becke weights (H5) are taken into this step if job 1 confirms
 they are the largest host item; [Q2] the layout sort stays on the host (counting sort); [Q3]
 the pair list (H4) only if it is above 5% of the step.
+
+## Fused primitive build: plan (G3d, approved 2026-12-29: F0 only, then G4)
+
+Where the derivative pass stands (job 64095411): one A100 replaces 41.5 cores on the elf pass
+(density 25.2, hessian 34.9), and the primitive build is 42-55% of the device time. Per block
+it is about 60 elementwise torch operations plus a power table, on blocks of 600-6000 points
+(5 to 55 blocks per atom grid), so both the per-operation overhead and
+the temporaries count.
+
+Design:
+
+- One `@cuda.jit` kernel, one thread per (point, primitive group) of a block. A group is the
+  primitives of one centre and exponent (1 to 15 columns), so the thread takes one distance
+  and one exp, then writes the group's columns of every row: the value, with derivatives the
+  3 first and the 6 second derivatives. A group beyond `EXP_CUTOFF` writes zeros.
+- The expressions are those of `charge_engine._primitive_block_derivs`, in its order (powers
+  by repeated multiplication, f0, f1, f2 per axis, then the products), so the differences
+  from the numba route are exp and multiply-add contraction only. Value class unchanged (P1;
+  the tests' 1e-12).
+- Output: one (rows, points, columns) tensor per block, from one buffer reused over the pass.
+  The matrix products and reductions after it (`orbital_values`, `orbital_products`,
+  `density_derivatives`) are unchanged.
+- A new module `core/gpu_primitives.py` holds the kernel; `gpu_kernels._primitive_blocks` uses
+  it for CUDA devices only. The torch `_primitives` stays for the CPU device, which the local
+  tests run on.
+- Block size: with the temporaries gone a block needs rows x 8 bytes per element (elf 0.13 GB,
+  hessian 0.34 GB at 2^22 elements), so `BLOCK_ELEMENTS` is swept again (2^22, 2^23, 2^24).
+  Larger blocks cut the per-block host work and launches but screen less tightly.
+
+Steps:
+
+| step | what | where |
+|---|---|---|
+| F0 | Prototype (scratch): the kernel swapped into `_primitive_blocks`; the three passes on the 12-job ladder against numba at 1 thread and against the torch build; agreement, bitwise repeat, peak memory, the block-size sweep, and the per-block split (host screening, kernel, products) | simulator locally, then one A100 job |
+| F1 | Go or no-go on F0: integrate only if the elf pass gains 1.3x or more (55 cores per A100 from the summed times) | - |
+| F2 | `core/gpu_primitives.py`, the dispatch, the block size F0 picked | local |
+| F3 | Validation job: tests on CUDA, the bench's three passes, `gpu_e2e_check.py` on the 121 jobs | one A100 job |
+
+Tests:
+
+- The kernel under the simulator against `_primitive_block_derivs` for the three derivative
+  levels on blocks of both fixtures, a cut-off group included: within 1e-13 of the largest
+  value per row.
+- tests/test_gpu_kernels.py unchanged: it covers the torch build on the CPU device and, with
+  `QTAIM_GEN_TEST_DEVICE=cuda`, the new build through the same 1e-12 checks.
+- Numba route byte-identical to trunk; engine suites on the numba route and with
+  `QTAIM_GEN_DEVICE=cpu`.
+
+Gate (F3): elf pass at 55 cores or more per A100 from the summed times; every pass within the
+tests' 1e-12; peak device memory no higher than now (1.39 GB elf, 1.79 GB hessian); 0 MBIS
+selection flips and the accepted difference classes on the 121 jobs.
+
+What it buys [I]: if the kernel takes the primitive build from about half of the pass to a
+tenth, the elf pass goes to 60-70 cores per A100 and the device term of
+R = min(0.5 / (1 - f), 1 / (32 (f_d / E_d + f_m / E_m))) from 2.7 to 3.5-3.9 CPU nodes. The
+cap, 1.8-2.1, is still the smaller term, so by this model R does not move: the gain is device
+headroom (at the cap the A100s would be about 55% busy instead of 75%), which matters only if
+16 workers sharing an A100 through MPS cost more than the model assumes. G4 measures that.
+
+One commit per step, nothing pushed.
+
+Answers (2026-12-29): [Q1] (b): F0 only, then G4; F2 and F3 only if G4 shows the node
+device-bound. [Q2] The torch primitive build stays for the CPU device.
 
 ## Results
 
