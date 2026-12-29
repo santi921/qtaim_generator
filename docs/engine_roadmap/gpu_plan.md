@@ -391,6 +391,37 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G3d, F0: fused primitive build prototype (2026-12-29, NERSC job 64154925, one A100-SXM4-40GB,
+code at a4a5f0e with the scratch kernel `prim_proto.py` swapped in for `gpu_kernels._primitives`,
+40 min; records `64154925.prim_{torch22,fused22,fused23,fused24}.jsonl`, `nersc_64154925.txt` in
+`data/engine_test_2026-12/gpu_pilot/`):
+
+- The three grid passes on the 12-job ladder, 3 atom grids per job, numba at 1 thread as the
+  reference. Cores one A100 replaces, from the summed times (min / median / max over the jobs):
+
+  | build, elements per block | density pass | elf pass | hessian pass | peak device memory, elf / hessian |
+  |---|---|---|---|---|
+  | torch, 2^22 (the branch) | 24.6 (8 / 22 / 43) | 40.1 (18 / 35 / 67) | 33.9 (18 / 29 / 56) | 0.72 / 1.23 GB |
+  | kernel, 2^22 | 24.8 (9 / 22 / 44) | 44.2 (20 / 41 / 75) | 36.9 (20 / 31 / 61) | 0.34 / 0.69 GB |
+  | kernel, 2^23 | 37.0 (10 / 34 / 68) | 63.7 (23 / 56 / 94) | 43.5 (21 / 38 / 69) | 0.57 / 1.36 GB |
+  | kernel, 2^24 | 47.0 (11 / 46 / 83) | 71.0 (22 / 61 / 99) | 44.2 (20 / 37 / 69) | 1.06 / 2.61 GB |
+
+  The 2^23 and 2^24 runs also lift the cap on points per block (`BLOCK_MAX` 65536 instead of
+  8192).
+- Values: against the numba route within 2.6e-13 of each quantity's largest value in every
+  configuration, the same as the torch build; on one 25-atom atom grid the kernel build and
+  the torch build differ by 5.4e-13 at most, and every pass repeats bit for bit. Under the
+  simulator and on a workstation A5000 the three passes agree with the numba route as the
+  torch build does (within 2.4e-14 on two fixtures and a 33-atom job).
+- Reading: at the same block size the kernel gains 1.1x on the elf pass, not the 1.5x or more the
+  plan estimated; a thread per (point, group) is not much faster than the torch operations on
+  blocks this large. Its gain is memory: half of the torch build's, so the block can double
+  for the same peak, and the larger block is what gives 1.59x on the elf pass (63.7 cores, the
+  go mark was 55) and 1.5x on the density pass at 2^23. The hessian pass gains 1.28x. 2^24
+  adds 11% on the elf pass for twice the memory and exceeds today's hessian peak.
+- By the decision of 2026-12-29 (F0 only, then G4) the kernel is not integrated; if G4 finds
+  the node device-bound, F2 takes it with 2^23 elements per block.
+
 G3c, H0-H3 and the Jacobian prototype (2026-12-29; local, and NERSC job 64146358, one
 A100-SXM4-40GB, code at 6de9855, 7 min; records `64146358.jac.jsonl`, `nersc_64146358.txt` and
 the scratch script `jac_proto.py` in `data/engine_test_2026-12/gpu_pilot/`):
