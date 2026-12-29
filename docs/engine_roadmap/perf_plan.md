@@ -26,6 +26,54 @@ worker process 1.6-2.9x; serial or poorly scaling: surface polygonize/eliminate,
 paths and Newton search, fuzzy_bond, fukui. At full_set 0 one thread per job gives 1.4-2.5x
 more jobs per core-hour than four (derived from separate 1- and 4-thread runs).
 
+After phase 2b (2026-12-25), from the per-stage timers the engines record in provenance.json
+(`engines.<engine>.timings_s`) and timings.json, full_set 1, 1 thread per job, summed over jobs. The
+stage timers cover 1,732 of the 1,739 measured core-s per job on NERSC.
+
+| stage | NERSC openac 440 (p2b_fix_128x1) | LRC tm_react 168 (p2b_branch_56x1) | LRC, without 3 slow MBIS jobs |
+|---|---|---|---|
+| MBIS charge fitting (selection) | 40.8% | 62.8% | 67.2% |
+| density + derivatives pass (ELF/IBSI) | 36.2% | 13.7% | 18.9% |
+| MBIS fuzzy refit | 0.9% | 14.1% | 0.8% |
+| CHELPG | 4.3% | 3.6% | 5.0% |
+| QTAIM engine | 7.2% | 1.8% | 2.4% |
+| surface engine | 3.5% | 1.3% | 1.9% |
+| fuzzy_bond | 2.9% | 0.8% | 1.1% |
+| becke | 1.7% | 0.7% | 1.0% |
+| mean core-s per job | 1,732 | 1,925 | 1,387 |
+
+- MBIS charge fitting is broad, not a tail: its median share of a job is 41% (NERSC) and 53% (LRC).
+  On NERSC it is 67-72% of jobs below 60 atoms; above 100 atoms the derivatives pass leads (43%,
+  MBIS 30%).
+- The LRC fuzzy refit share is three jobs: MOBH23_Ir4 (23,610 s, fixed by the 3a stall stop) and
+  MOBH19_Re4 step37 (19,325 s) and step34; the two Re4 jobs also spend 22,800 and 25,280 s in MBIS
+  charge fitting (the drift case, out of 3a scope).
+- Consequences [I]: MBIS selection is the largest CPU target at full_set 1; the derivatives pass is
+  the GPU target (P5); 3b (QTAIM, 2-7%) is worth about 1-3% of a full_set 1 job.
+
+full_set 0 after phase 2b + 3a (NERSC openac 440, p3a_l0_128x1, m5168 job 64092071, 1 thread per
+job, 2026-12-28): 653 core-s per job, wall 3,609 s, 656 jobs per hour steady state, peak worker RSS
+1.47 GB. Reweighted column [I]: per-stage power law in atom count fitted over the 440 jobs (10-211
+atoms), scaled to the sample mean, averaged over the OMol histogram (6.7% of OMol below 10 atoms
+and 1.0% above 211 are extrapolated). openac jobs are actinide complexes with more basis
+functions per atom than typical OMol, so the reweighted seconds are an upper estimate; the shares
+are the usable part.
+
+| stage | share, openac 440 | share, OMol-reweighted [I] | s per job, reweighted [I] | exponent |
+|---|---|---|---|---|
+| density | 39.3% | 38.0% | 157 | 1.39 |
+| QTAIM engine | 22.0% | 20.4% | 84 | 1.67 |
+| native convert | 10.2% | 13.2% | 55 | 0.37 |
+| surface engine | 11.4% | 12.1% | 50 | 0.92 |
+| fuzzy_bond | 9.5% | 9.1% | 38 | 1.41 |
+| becke | 4.7% | 4.2% | 17 | 1.97 |
+| fukui | 1.1% | 1.1% | 4.5 | 1.37 |
+| mean core-s per job | 653 | | 412 | |
+
+- Density is the largest full_set 0 stage and is the same work as the derivatives pass at
+  full_set 1 (P5 GPU target). QTAIM is about 20% at full_set 0 against 7% at full_set 1, so 3b is
+  worth more at level 0 than the 1-3% above.
+
 ## Expected gain [I]
 
 Per-stage factors are prototype measurements; combining them assumes they are independent.
@@ -421,12 +469,133 @@ Phase 2b cluster run (2026-11-28/29), trunk (c44a3f8) vs branch, full_set 1, 1 t
 
 First (agreed 2026-11-30): the MBIS stall stop, which also takes in the stalled check fit row.
 
+Work plan (agreed 2026-12-01): two PRs, each measured locally first (P3), then one NERSC openac 440
++ LRC tm_react 168 run at the end.
+
+- 3a, MBIS (branch perf/phase3a, ENGINE_VERSION 12, MBIS_FAMILY): (1) the stall stop; (2) the
+  stalled check fit stop, folded into it; (3) the two review items deferred from phase 2b: a
+  "distance" stop with a borrowed Jacobian (fuzzy refit `start`, check fit `near`) only after a
+  step with a fresh Jacobian, and `near` only when the check fit's shell layout matches the
+  default fit's. Local inputs: the 113-job set, MOBH23_Ir4 (data/edge_cases/ir4) and the LRC
+  cap-bound jobs MOBH19_Re4 step37 and step34 and MOBH10_Ag1Ta5 (data/edge_cases/slow_mbis).
+  At the end of 3a, explore MBIS map continuity (how much it helps reproducibility, how stable
+  it is) before deciding whether to do it; it is not part of either PR.
+- 3b, QTAIM and bond paths (ENGINE_VERSION 13, qtaim): seed thinning and capture radius, RK2
+  step 0.10 Bohr.
+
+3a results so far (local, 1 thread unless noted):
+
+- Stall stop, fuzzy refit only (agreed 2026-12-03). The first rule (per-step change within 1% over
+  a chunk and charges within 1e-6 e) never fired on MOBH23_Ir4: its refit converges linearly at
+  0.973 per 500-cycle chunk, not a stall. The rule now extrapolates: with r the slower of the
+  charge-move and per-step-change rates over two equal chunks, stop (rule "stalled", counted as
+  converged) when the charges have dq r / (1 - r) < 1e-4 e left to move (MBIS_STALL_LEFT), or
+  when r >= 1 and no charge moved 1e-6 e. Earliest stop: the end of the third fallback chunk.
+  - MOBH23_Ir4 full charge engine (4 threads): 4938 -> 898 s, fuzzy refit 21000 -> 3000
+    evaluations; mbis_fuzzy_density within 2.7e-5 e and mbis_fuzzy_spin within 2.5e-6 of trunk's
+    capped refit, every other output identical. Trunk's capped state is itself about 1.2e-5 e
+    short (extrapolated).
+  - Not on the charge-grid fits: on MOBH10_Ag1Ta5 it stopped two converging fits, moved the MBIS
+    charges 3.6e-5 e and left the work to the costlier main grid (refit 3 -> 2004 evaluations,
+    2453 -> 3045 s).
+  - 113-job set: no fit stalls; values identical to trunk.
+- Known case, out of 3a scope (decided 2026-12-07): MOBH19_Re4 step37 and step34. The default
+  charge fit drifts, not stalls: population moves from Re shell 4 to shell 5 (10.76 -> 9.30 e
+  before the cap, accelerating from 0.04 to 0.06 e per 500 cycles), the width gap
+  opens (0.166 -> 0.189), the objective keeps rising and ends above the converged sigma_x0.6 fit
+  (Re shells merged 6 -> 5) by 1.1e-6 relative, so the capped default fit is selected. Its MBIS
+  charges depend on the cap (still moving 3-4e-4 e per 500 cycles) and the fuzzy refit caps too;
+  mbis_converged False flags both, as on trunk. step37 MBIS: 18479 s. Neither the stall stop nor
+  the merge check addresses a drift; a long run of the default fit or a line search along the
+  slow direction is a later research item.
+- Dropped check fits (MBIS_DROP_AT 200). A check fit is stopped at evaluation
+  200 (rule "dropped", not converged) when its objective is below fallback_above, the best
+  converged fit's objective + MBIS_TIE_REL: it cannot be selected and its remaining evaluations
+  are wasted. Only check fits without the plain fallback: on the 113-job set the fallback group
+  includes Ti3Cu2 sigma_x1.5, which is below the bound at 200 and later converges above the
+  selected fit's objective by merging shells, so dropping it there would flip the selection.
+  Dropped fits are recorded in the metadata (mbis_stop_rule "dropped"); mbis_unique ignores them.
+  - Probe before implementing (113 jobs): 41 check fits stop at 200, 7 of them would have
+    converged later (metadata only), 0 selection flips, 17.2% of selection evaluations saved.
+  - Implemented (113 jobs vs the stall-stop baseline): 112 jobs bitwise identical in selected
+    charges, fuzzy charges and fuzzy populations; 40 jobs with a dropped fit; selection
+    evaluations 168,367 -> 139,922 (1.20x).
+  - NERSC openac check (job 62819499, the 17 at-risk actinide jobs from scan_risk.py,
+    14.6 min): every selection unchanged, charges identical to the stored values
+    (max difference 0.0). The dithiolates run their checks with the fallback, so no dropper; in
+    the nitrates the winning check fits converge before evaluation 200, except ThN6O18 WB97M-V
+    sigma_x1.5, which is 3.15e-3 relative above the bound at 200 and is not dropped.
+- Borrowed-Jacobian confirmation and `near` layout (agreed 2026-12-24, the two phase 2b review
+  items). A "distance" stop on a borrowed Jacobian (the fuzzy refit's `start`, a check fit's
+  `near`) builds a fresh Jacobian at the stop point and runs one more chord: the fit stops only if
+  that chord also converges, otherwise it continues. A check fit borrows the default fit's
+  Jacobian only when its shell layout equals the default fit's.
+  - 113 jobs + MOBH23_Ir4 vs the item 2 code: 0 selection flips, selected charges bitwise
+    identical; fuzzy charges within 1.4e-9 e and fuzzy populations within 2.1e-9 (the 1e-8
+    distance rule); no rule or convergence status changed. Evaluations: selection 147,139 ->
+    147,321 (+0.1%), fuzzy refit 5,430 -> 5,531 (+1.9%), about one per confirmed stop.
+    tm_react MOR3_Ti2 OC1 rev_step0_2_3: a check fit's borrowed stop was rejected, 49 more
+    evaluations, same selection.
+    MOBH23_Ir4 identical (its refit stops by the stall rule).
+  - Cost (12 jobs of 27-54 atoms, main grid, 1 thread): one Jacobian build is 0.98-6.2 s, 3.4-7.8x
+    one map evaluation (0.20-0.81 s); the confirmation is 26-55% of a 2.8-13.2 s fuzzy refit.
+    Estimated [I] 1-2% of MBIS time on the set. Kept in both selection and the fuzzy refit
+    (decided 2026-12-25) so that no stop rests on an unchecked borrowed Jacobian.
+- Map continuity, explored and parked (decided 2026-12-28). The only cutoff of the MBIS map that
+  depends on the fit parameters is MBIS_DENCUT (a shell term below 1e-10 is dropped, and a point
+  whose terms all fall below it drops out); ATMRHOCUT and the tmpden > 1e-14 point filter are fixed
+  per geometry. Variant V1 removed the term cut (MBIS_DENCUT 1e-300, ATMRHOCUT kept), measured
+  against the 3a code (V0) from source copies, branch unchanged:
+  - Reproducibility (48 actinide TZVP jobs, Sm3Ir3, 6 controls; selected fit and fuzzy refit each
+    re-converged from 5 starts perturbed by +-1e-2 in log parameters): V0 spread max 3.1e-4 e on
+    the charge grid and 3.0e-4 e on the main grid (PuNO5Cl3 spin 1 and 3, NpN6O18, UN3O11 R2SCAN),
+    V1 max 1.7e-7 e and 2.2e-10 e. The term cut is the cause of the fixed-point clusters;
+    Sm3Ir3 (1.7e-7 e in both) has another.
+  - Values (113 jobs + MOBH23_Ir4, V1 vs V0): charges median 1.5e-4 e, p90 4.1e-2 e, max 9.9e-2 e
+    (the eight PuNO5Cl3 spin 1 jobs are the largest); 22 jobs move more than 0.03 e, past the agreed
+    Multiwfn max criterion; 8 selection flips. Cost: median 1.8x per map evaluation (an upper
+    estimate, the V1 run shared the machine with about 27 processes); MOBH23_Ir4 selection 495 ->
+    22,284 evaluations.
+  - Parked: the spread it removes (3e-4 e, accepted 2026-11-28) is about 100x below the criterion,
+    and removing the cut moves values past it. A tapered cut (V2: smooth weight between 1e-11 and
+    1e-10, Jacobian term added) would move values less; not pursued.
+- NERSC openac 440, whole 3a change set (2026-12-28, m5168 jobs 64092064 trunk a34ac4b / 64092067
+  branch, full_set 1, 128x1, one run each; scripts/perf/compare_trees.py and the provenance
+  timers):
+  - Values: charge.json, qtaim*.json and every other output bitwise identical; fuzzy_full.json MBIS
+    fuzzy density max 1.6e-10 e, spin max 4.2e-12; provenance differs only in versions, timers and
+    stop records.
+  - Time, summed over jobs: MBIS charge fitting 707 -> 630 s per job (-11.0%), MBIS fuzzy refit
+    15.8 -> 25.4 s per job (+60%, the borrowed-Jacobian confirmation, 1.5% of MBIS time), derivatives
+    pass (unchanged) -0.5%. Mean core-s per job 1,846 -> 1,769 (-4.1%), median 1,605 -> 1,482 s,
+    wall 9,285 -> 8,754 s, steady-state throughput 248 -> 252 jobs per hour. Per-job timings are
+    noise-dominated on shared nodes (unchanged derivatives pass p10/p90 -26%/+42% per job); only
+    sums over the 440 jobs are used.
+- Remaining for 3a: LRC tm_react 168 run (LRC down 2026-12-28).
+- Per-guess cost of MBIS selection (NERSC openac 440, 3a code, m4292 job 63884335, 1 thread per
+  job; wavefunctions rebuilt from the source moldens; scripts in
+  data/engine_test_2026-12/mbis_split): selection 317 s per job (plus 83 s per job for the
+  charge-grid density, not timed as MBIS here).
+
+  | guess | share of selection time | map evaluations | selected | stop rules |
+  |---|---|---|---|---|
+  | default | 31.4% | 151,812 | 423 | distance 435, step 5 |
+  | sigma_x0.6 | 31.2% | 132,099 | 1 | distance 410, dropped 22, step 8 |
+  | sigma_x1.5 | 35.9% | 130,007 | 16 | distance 261, dropped 151, step 20, none 8 |
+
+  The check fits are 67% of selection time (per job median 73%, p10 61%, p90 82%); 45 jobs have
+  more than one solution and 17 select a check fit. Inside a fit, map evaluations are 94-96% of
+  the time, Jacobian builds 3-6%, objective calls 1.5%; pair setup is 1.4% of selection. The
+  slowest jobs (Cf and Pu dithiolates, 1,200-2,400 s) run each guess to about 2,000 evaluations:
+  the accelerated fit fails at 1,000 and the plain fallback converges after its first merge check.
+  The LRC tm_react run of the same script was not done (decided 2026-12-28).
+
 | Option | Prototype gain | What to measure before deciding |
 |---|---|---|
-| MBIS stall stop (first; agreed 2026-11-30): in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY). Keep the chord retries in later fallback chunks: MOR3_V2 converges by a later chunk's chord (4045 evaluations, 1.2e-10 e from the reference), and without them stops 2.3e-7 e short in 7449 |
-| MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop) | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
+| MBIS stall stop (first; agreed 2026-11-30). Done in 3a (ENGINE_VERSION 12), fuzzy refit only, extrapolated rule; see 3a results above. Original proposal: in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY). Keep the chord retries in later fallback chunks: MOR3_V2 converges by a later chunk's chord (4045 evaluations, 1.2e-10 e from the reference), and without them stops 2.3e-7 e short in 7449 |
+| MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop). Done in 3a (rule "dropped", check fits without fallback); see 3a results above | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
 | MBIS stopping rule (agreed 2026-11-27, P1c): done in 2.6 (chord distance rule, ENGINE_VERSION 11). Measured: openac 440 within the accepted fixed-point clusters; the LRC Re4 job still runs both fits to their caps (phase 2b cluster run) | - | - |
-| MBIS map continuity: smooth MBIS_DENCUT and the reach cutoffs so actinide fits stop landing on different members of a fixed-point cluster (2.6 results) | none (reproducibility, up to 3e-4 e on Pu) | changes Multiwfn parity; own ENGINE_VERSION bump |
+| MBIS map continuity: smooth MBIS_DENCUT and the reach cutoffs so actinide fits stop landing on different members of a fixed-point cluster (2.6 results). Explored at the end of 3a and parked (2026-12-28): removing the cut ends the clusters but moves charges up to 0.099 e; see 3a results above | none (reproducibility, up to 3e-4 e on Pu) | - |
 | QTAIM: drop seeds within 0.2 Bohr of an earlier seed; stop a seed within 0.03 Bohr of a CP of an earlier stage | 1.4-1.8x fewer Newton evaluations | CP-set changes on the LRC tier 2 set; the 0.0115 Bohr BCP-RCP case |
 | Bond paths: RK2 step 0.10 Bohr (stop radius unchanged) | 3.3x fewer evaluations | end-CP changes; 0 of 1,671 BCPs so far |
 
