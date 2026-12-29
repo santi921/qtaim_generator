@@ -187,6 +187,72 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+Fused MBIS map, prototype (2026-12-28, NERSC job 64104661, one A100-SXM4-40GB, repo code at
+4fe75b1, 14 min; scratch script `data/engine_test_2026-12/gpu_pilot/fused_mbis.py`, records
+`64104661.fused.jsonl` and `nersc_64104661.txt` there; not in the repo yet):
+
+- Three single-pass CUDA kernels on torch-owned tensors, no large temporaries, no scatter-add:
+  (1) one thread per grid point sums its shell terms (the numba route's order and cutoffs) into
+  share = w / rho0; (2) the pairs sorted by atom and cut into pieces of `seg` pairs, one thread
+  per piece sums term x share and term x share x d per shell; (3) one thread per (atom, column)
+  sums that atom's pieces. 24 bytes per pair on the device plus the partial sums (2.05 GB at 211
+  atoms, 76.5 M pairs); the layout (a stable sort of the pairs by atom, on the host) takes
+  0.03-4.2 s once per pair list.
+- Written twice, as numba-cuda `@cuda.jit` and as CuPy `RawKernel` (CUDA C). The two give the
+  same bits. Every evaluation repeated bit for bit; largest difference against the numba route
+  3.6e-14 of the largest value at seg 32, 1.4e-14 at seg 128, 6.3e-15 at seg 512.
+- Per evaluation, ms / cores replaced (numba route at 1 thread; 6 evaluations per job along the
+  plain iteration):
+
+  | job | atoms | pairs (M) | numba 1 core ms | numba-cuda seg 128 | numba-cuda seg 512 | CuPy seg 128 | CuPy seg 512 |
+  |---|---|---|---|---|---|---|---|
+  | PuNO5Cl3 TZVPD | 10 | 1.1 | 26 | 0.92 / 29 | 1.84 / 14 | 0.63 / 42 | 1.57 / 17 |
+  | NpN6O18 TZVPP | 25 | 3.5 | 75 | 0.99 / 75 | 1.60 / 47 | 0.69 / 108 | 1.37 / 54 |
+  | CmC16N8S8 TZVP | 38 | 9.1 | 198 | 1.54 / 128 | 1.86 / 106 | 1.11 / 179 | 1.62 / 122 |
+  | CmC16N8S8 TZVPP | 38 | 9.4 | 203 | 1.55 / 131 | 1.85 / 110 | 1.12 / 182 | 1.60 / 127 |
+  | BkC28H32 TZVPP | 61 | 19.7 | 374 | 3.68 / 102 | 2.34 / 160 | 2.52 / 148 | 2.04 / 183 |
+  | AmC27N2H42I SVP | 73 | 23.8 | 447 | 4.22 / 106 | 2.51 / 178 | 3.09 / 145 | 2.21 / 202 |
+  | NpC27N2H42I TZVPP | 73 | 24.1 | 448 | 4.20 / 107 | 2.55 / 176 | 3.15 / 142 | 2.23 / 201 |
+  | NpSi6C33H63 TZVP | 103 | 33.3 | 626 | 6.23 / 101 | 3.11 / 201 | 4.41 / 142 | 2.73 / 229 |
+  | AmC58H52N2S4 TZVP | 118 | 36.3 | 690 | 7.14 / 97 | 4.01 / 172 | 5.23 / 132 | 3.36 / 206 |
+  | UC58H52N2S4 TZVPP | 118 | 36.1 | 680 | 7.70 / 88 | 3.44 / 198 | 5.19 / 131 | 3.06 / 222 |
+  | UC72H60N3P6Se6 SVP | 148 | 47.4 | 894 | 9.28 / 96 | 6.71 / 133 | 6.31 / 142 | 5.72 / 156 |
+  | UC84N3H114O9 SVP | 211 | 76.5 | 1455 | 14.32 / 102 | 13.77 / 106 | 9.82 / 148 | 9.20 / 158 |
+
+  | route | E_m from the summed times | E_m: min / median / max |
+  |---|---|---|
+  | torch route (4fe75b1) | 6.2 | 5.2 / 6.1 / 6.5 |
+  | numba-cuda, seg 128 | 99 | - |
+  | numba-cuda, seg 512 | 134 | - |
+  | numba-cuda, seg 128 below 15 M pairs, 512 above | 141 | 29 / 146 / 201 |
+  | CuPy, seg 128 | 141 | - |
+  | CuPy, seg 512 | 167 | - |
+  | CuPy, seg 128 below 15 M pairs, 512 above | 179 | 42 / 182 / 229 |
+
+- seg 32 is slower everywhere (59 and 96 from the summed times): kernel 3 then sums thousands of
+  pieces per atom in one thread. Multiplying by 1 / sigma in place of dividing gives no
+  consistent gain (from the summed times numba-cuda 139 against 141, CuPy 170 against 179;
+  single cases -26% to +22%); not worth a value change.
+- Where the time goes (CuPy, synchronized after each kernel), share / pieces / atoms / download:
+  38 atoms 32 / 37 / 26 / 5% at seg 128; 211 atoms 20 / 75 / 5 / 1% at seg 512. [I] Kernels 2
+  and 3 are bound by the length of one thread's sum on small jobs and by throughput on large
+  ones; a two-level kernel 3 would let seg stay at 128.
+- Environment. Neither package is in the generator env (numba 0.68.0, torch 2.11.0+cu130 with
+  cuda-bindings 13.2.0). numba-cuda 0.30.4 needs cuda-core 1.3.1, which refuses cuda-bindings
+  below 13.5 at import (pip does not catch it); torch accepts 13.5.1. Tested in an overlay venv
+  (`--system-site-packages`, generator env untouched): numba-cuda[cu13] 0.30.4 (adds cuda-core,
+  nvidia-nvvm, nvidia-cuda-cccl, cuda-bindings 13.5.1) and cupy-cuda13x 14.2.0 (no further
+  packages; 14.3.0 wants nvmath-python). Both run kernels on torch tensors through the CUDA
+  array interface with no copy and leave torch working. Cold start in a fresh process on the
+  A100 node (packages on Lustre): numba-cuda 29-34 s (import, compile, first launch), CuPy 16 s
+  (2.3 s of it after the import). On the workstation 0.6 s and 0.4 s.
+- Reading [I]. With E_m of 134 or more and E_d = 41.5 the A100 term of R is
+  1 / (32 (0.36 / 41.5 + 0.42 / 134)) = 2.6, above the cap 0.5 / (1 - 0.78) = 2.3: on openac
+  the MBIS map no longer limits a GPU node with either toolkit, the 22% of a job that stays on
+  the cores does, and of the two device terms the derivative pass is now three times the MBIS
+  map. Open: 16 workers sharing an A100 (G4), how much of the MBIS share f_m is the map itself,
+  and small jobs (29-42x at 10 atoms, a floor of about 0.6 ms per evaluation).
+
 Download removal and G3 (2026-12-28, code at 55c50f5; local, torch CPU device):
 
 - `gpu_kernels.orbital_products`: phi^2 times the occupations on the device, plus the squared
