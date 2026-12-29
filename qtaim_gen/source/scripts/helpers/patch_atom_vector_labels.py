@@ -148,14 +148,17 @@ def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup, char
     """Train statistics: one scale per vector target and mean/std of the raw Becke charge.
 
     The vector scale is the RMS component over atoms with a finite vector (no mean
-    shift). The raw Becke statistics follow HeteroGraphStandardScalerIterative: NaN
-    counts as 0.0 and every atom counts, population std, guard_std. Graphs whose raw
-    Becke charges fail the charge_sum_tol check are NaN before they get here, so a
-    bad population never enters the mean or the std.
+    shift). The raw Becke mean and population std (guard_std) are taken over the
+    atoms that keep a label: graphs whose raw Becke charges fail the charge_sum_tol
+    check are all NaN before they get here and count neither as values nor as atoms.
+    That is what a fresh build with missing_data_strategy "skip" fits, since it drops
+    those graphs. (A "sentinel" build keeps them and its iterative scaler counts each
+    NaN as 0.0, so its statistics differ slightly.)
     """
     sum_sq = np.zeros(len(VECTOR_LABEL_NAMES))
     n_vec = np.zeros(len(VECTOR_LABEL_NAMES))
     q_sum = q_sum2 = 0.0
+    q_n = 0
     cov = _new_coverage()
     for path in _resolve_train_paths(train_lmdb):
         for k, v in _iter_graph_items(path, "fit " + os.path.basename(path)):
@@ -169,17 +172,20 @@ def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup, char
                 ok = np.isfinite(vec[:, t]).all(axis=1)
                 sum_sq[t] += float((vec[ok, t].astype(np.float64) ** 2).sum())
                 n_vec[t] += int(ok.sum())
-            q0 = np.nan_to_num(q, nan=0.0)
-            q_sum += float(q0.sum())
-            q_sum2 += float((q0 ** 2).sum())
+            q_ok = q[np.isfinite(q)]
+            q_sum += float(q_ok.sum())
+            q_sum2 += float((q_ok ** 2).sum())
+            q_n += int(q_ok.size)
     n = cov["atoms"]
     if n == 0:
         raise RuntimeError(f"Cannot fit label stats: 0 graphs found in {train_lmdb}")
     if (n_vec == 0).any():
         raise RuntimeError(f"No finite atomic dipoles for {VECTOR_LABEL_NAMES} in {train_lmdb}: {n_vec}")
-    mean = q_sum / n
+    if q_n == 0:
+        raise RuntimeError(f"No usable raw Becke charge in {train_lmdb}")
+    mean = q_sum / q_n
     std = guard_std(
-        torch.tensor([np.sqrt(max(q_sum2 / n - mean ** 2, 0.0))], dtype=torch.float64),
+        torch.tensor([np.sqrt(max(q_sum2 / q_n - mean ** 2, 0.0))], dtype=torch.float64),
         torch.tensor([mean], dtype=torch.float64),
     )
     return {
@@ -190,6 +196,7 @@ def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup, char
         "raw_becke_mean": mean,
         "raw_becke_std": float(std[0]),
         "raw_becke_sum_x2": q_sum2,
+        "raw_becke_n_atoms": q_n,
         "charge_sum_tol": charge_sum_tol,
         "coverage": cov,
     }
@@ -282,8 +289,8 @@ def patch_lmdb(
 
     new_names = names + [RAW_BECKE_NAME]
     new_target = {**target_dict, "atom": new_names}
-    # other node types keep their stamped order when there is one, else target_dict's
-    stored_names = extract_stored_label_names(extra_raw) or normalize_label_names(target_dict)
+    # other node types keep their stamped order where there is one, else target_dict's
+    stored_names = {**normalize_label_names(target_dict), **(extract_stored_label_names(extra_raw) or {})}
     extra = build_extra_dataset_info({**stored_names, "atom": new_names}, extra_raw)
     extra["vector_label_names"] = {"atom": list(stats["vector_label_names"])}
     extra["vector_label_scale"] = {"atom": list(stats["vector_label_scale"])}
@@ -294,6 +301,11 @@ def patch_lmdb(
     mean, std = scaler["mean"]["atom"].to(torch.float64), scaler["std"]["atom"].to(torch.float64)
     if len(mean) != len(names):
         raise RuntimeError(f"{old_label_scaler}: {len(mean)} atom label columns, LMDB has {len(names)}")
+    if "charge_sum_tol" not in stats:
+        raise ValueError(
+            "stats were fitted by a version without the charge-sum check; rerun fit_label_stats "
+            "so the statistics match the labels this version writes"
+        )
     q_mean, q_std = stats["raw_becke_mean"], stats["raw_becke_std"]
     tol = stats["charge_sum_tol"]
 

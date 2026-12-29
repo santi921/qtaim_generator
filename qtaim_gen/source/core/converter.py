@@ -44,6 +44,7 @@ from qtaim_gen.source.utils.lmdbs import (
 )
 from qtaim_gen.source.core.parse_orca import ORCA_PARSER_VERSION
 from qtaim_gen.source.utils.atom_vector_labels import (
+    RAW_BECKE_FUZZY_KEY,
     RAW_BECKE_LEAK_ATOM,
     RAW_BECKE_LEAK_GLOBAL,
     RAW_BECKE_NAME,
@@ -2146,15 +2147,30 @@ class GeneralConverter(Converter):
                 self.logger.warning(f"{RAW_BECKE_NAME} is a target: dropping the inputs {leaked}")
             self.keys_data["atom"] = [k for k in self.keys_data["atom"] if k != RAW_BECKE_LEAK_ATOM]
             self.keys_data["global"] = [k for k in self.keys_data["global"] if k not in RAW_BECKE_LEAK_GLOBAL]
-        # a restart must not mix graphs with and without the vector labels
-        if self.restart and self._existing_extra_raw is not None:
-            stored = "vector_label_names" in (pickle.loads(self._existing_extra_raw) or {})
-            if stored != self.atom_vector_labels and self.existing_graph_count > 0:
+        if self.restart and self.existing_graph_count > 0:
+            # a restart must not mix graphs with and without the vector labels; an LMDB
+            # without the stamp was built before the option existed, so without them
+            extra = pickle.loads(self._existing_extra_raw) if self._existing_extra_raw is not None else None
+            stored = "vector_label_names" in (extra or {})
+            if stored != self.atom_vector_labels:
                 self.close()
                 raise ValueError(
                     f"{self.file}: existing graphs were built with atom_vector_labels={stored}, "
                     f"this run asks for {self.atom_vector_labels}; rebuild with restart=False"
                 )
+            # nor graphs that still carry the inputs this version drops for a raw Becke target
+            if self._raw_becke_is_target:
+                with self.db.begin(write=False) as txn:
+                    names_raw = txn.get(b"feature_names")
+                names = pickle.loads(names_raw) if names_raw is not None else {}
+                stale = [k for k in names.get("atom", []) if k == RAW_BECKE_LEAK_ATOM]
+                stale += [k for k in names.get("global", []) if k in RAW_BECKE_LEAK_GLOBAL]
+                if stale:
+                    self.close()
+                    raise ValueError(
+                        f"{self.file}: existing graphs have the inputs {stale}, which leak the "
+                        f"{RAW_BECKE_NAME} target and are no longer built; rebuild with restart=False"
+                    )
 
     @staticmethod
     def _is_closed_shell_spin_feature(feat_key: str) -> bool:
@@ -2194,18 +2210,25 @@ class GeneralConverter(Converter):
 
     def _parse_fuzzy(self, dict_fuzzy: dict, n_atoms: int):
         """parse_fuzzy_data with this converter's filter, minus the inputs that leak a raw Becke target."""
+        if self._raw_becke_is_target:
+            # the population is the target in disguise: the parser never sees it, so it
+            # neither becomes an input nor fails the record on an unreadable value
+            dict_fuzzy = {k: v for k, v in dict_fuzzy.items() if k != RAW_BECKE_FUZZY_KEY}
         atom_feats_fuzzy, global_fuzzy_feats = parse_fuzzy_data(
             dict_fuzzy, n_atoms, self.fuzzy_filter, fill_missing=self._scheme_fill
         )
         if self._raw_becke_is_target:
             for feats in atom_feats_fuzzy.values():
                 feats.pop(RAW_BECKE_LEAK_ATOM, None)
-            for key in RAW_BECKE_LEAK_GLOBAL:
+            for key in (*RAW_BECKE_LEAK_GLOBAL, "missing_fuzzy_" + RAW_BECKE_FUZZY_KEY):
                 global_fuzzy_feats.pop(key, None)
         return atom_feats_fuzzy, global_fuzzy_feats
 
     def _extra_dataset_info_bytes(self) -> bytes:
         info = build_extra_dataset_info(self.keys_target, self._existing_extra_raw)
+        # carried-over metadata must describe this build, not an earlier one
+        for key in ("vector_label_names", "vector_label_units", "vector_label_scale"):
+            info.pop(key, None)
         if self.atom_vector_labels:
             info["vector_label_names"] = {"atom": list(VECTOR_LABEL_NAMES)}
             info["vector_label_units"] = VECTOR_LABEL_UNITS
@@ -2308,13 +2331,6 @@ class GeneralConverter(Converter):
             try:
                 dict_fuzzy_raw = self.__getitem__(self._data_input_to_lmdb_key["fuzzy"], key)
                 if dict_fuzzy_raw is not None:
-                    atom_feats_fuzzy, global_fuzzy_feats = self._parse_fuzzy(dict_fuzzy_raw, global_feats["n_atoms"])
-                    global_feats.update(global_fuzzy_feats)
-                    for atom_idx, fuzzy_feats in atom_feats_fuzzy.items():
-                        if atom_idx in atom_feats:
-                            atom_feats[atom_idx].update(fuzzy_feats)
-                        else:
-                            atom_feats[atom_idx] = fuzzy_feats
                     if self._derive_raw_becke:
                         q_raw, _, status, _ = checked_raw_becke_charges(
                             dict_fuzzy_raw, global_feats["n_atoms"], global_feats["charge"]
@@ -2326,6 +2342,13 @@ class GeneralConverter(Converter):
                                 return (key_str, None, failures)
                         for atom_idx, q in enumerate(q_raw):
                             atom_feats[atom_idx][RAW_BECKE_NAME] = float(q)
+                    atom_feats_fuzzy, global_fuzzy_feats = self._parse_fuzzy(dict_fuzzy_raw, global_feats["n_atoms"])
+                    global_feats.update(global_fuzzy_feats)
+                    for atom_idx, fuzzy_feats in atom_feats_fuzzy.items():
+                        if atom_idx in atom_feats:
+                            atom_feats[atom_idx].update(fuzzy_feats)
+                        else:
+                            atom_feats[atom_idx] = fuzzy_feats
                 else:
                     failures["fuzzy_full"].append(key_str)
                     if self.missing_data_strategy == "skip":
