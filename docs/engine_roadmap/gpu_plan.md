@@ -440,6 +440,36 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G4, N1-N5 and S1 (2026-12-29; local, and NERSC probe jobs 64157538 and 64157539; records
+`nersc_aff_cpu_64157538.txt`, `nersc_aff_gpu_64157539.txt`, scratch `affinity_probe.py` in
+`data/engine_test_2026-12/gpu_pilot/`):
+
+- N1-N3 (62bd508) and N4, N5 (4994a3f) are in the branch. Local checks: the five engine suites
+  with both GPU test files 126 passed, 3 skipped on the numba route, 92 passed with
+  `QTAIM_GEN_DEVICE=cpu`; `charge_engine.run` on the numba route byte-identical to trunk.
+- S1, reduced: the full runner does not run on the workstation (no `orca_2mkl`). Checked
+  instead with a probe task on the `local_process_config` workers: with `--device cuda` 4
+  workers get `QTAIM_GEN_DEVICE=cuda` and the two A5000s in blocks of two
+  (`CUDA_VISIBLE_DEVICES` 0, 0, 1, 1); without it the workers have neither, also when the
+  submitting shell has `QTAIM_GEN_DEVICE` set.
+- Worker placement, found while writing N4. parsl's block affinity exports `GOMP_CPU_AFFINITY`
+  and `KMP_AFFINITY` with the worker's block of CPUs, and the OpenMP runtime then binds the
+  worker's main thread to the block's first CPU (seen on the workstation: allowed CPUs 0-15
+  before the engine imports, 0 after; with 4 numba threads the threads sit on 4 CPUs of the
+  block). On Perlmutter the two hardware threads of a core are CPUs c and c + 64 (GPU node) or
+  c + 128 (CPU node), and a job holds both threads of its cores, so with one worker per core
+  the blocks are two CPUs of different cores and the first CPUs of the blocks cover only half
+  of the cores, each twice. Measured on a quarter-node allocation of each node type (32
+  logical CPUs, 16 cores, 16 workers x 1 thread): the 16 workers run on 8 physical cores, two
+  per core, on both the CPU node and the GPU node.
+- Consequence [I]: a whole CPU node at 128 x 1 with `--cpus-per-task=256`, the layout of the
+  perf plan's node runs, places 128 workers on 64 of the 128 cores by the same rule. Not
+  measured on a whole node. `throughput_nersc_gpu.slurm` restricts the runner to one hardware
+  thread per core (`taskset`), so S2 and S3 run one worker per core; the CPU reference of S3
+  needs the same.
+- S2 submitted: 64157656 (MPS) and 64157659 (no MPS), quarter node, 16 workers on one A100,
+  the first 110 jobs of the list, full_set 1.
+
 G3d, F0: fused primitive build prototype (2026-12-29, NERSC job 64154925, one A100-SXM4-40GB,
 code at a4a5f0e with the scratch kernel `prim_proto.py` swapped in for `gpu_kernels._primitives`,
 40 min; records `64154925.prim_{torch22,fused22,fused23,fused24}.jsonl`, `nersc_64154925.txt` in
