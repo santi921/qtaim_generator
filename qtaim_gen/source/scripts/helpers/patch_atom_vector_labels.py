@@ -26,9 +26,12 @@ Steps:
   build_label_scaler(old scaler, out, stats) -> label scaler with the extra column
   patch_lmdb(src, dst, ...)                  -> the new LMDB
 
-A missing charge record or an element mismatch between the fuzzy record and the graph
-aborts. A record without an atomic_dipole block or without becke_fuzzy_density is not
-an error: its values are NaN and it is counted in the returned coverage.
+A missing charge record, an element mismatch between the fuzzy record and the graph,
+or an unscaled source aborts. A record without an atomic_dipole block is not an error:
+its vectors are NaN and it is counted in the returned coverage. The raw Becke charges
+of a graph are kept only if every atom has a population and they add up to the net
+charge within charge_sum_tol (utils/atom_vector_labels.checked_raw_becke_charges);
+otherwise the whole column is NaN for that graph and it is counted.
 """
 
 import os
@@ -45,22 +48,25 @@ from qtaim_embed.utils.scalers import guard_std
 from qtaim_gen.source.scripts.helpers.add_pos_z_to_graphs import StructureLookup, _open_readonly
 from qtaim_gen.source.scripts.helpers.patch_global_charge_spin import _resolve_train_paths, charge_spin
 from qtaim_gen.source.utils.atom_vector_labels import (
+    CHARGE_SUM_TOL,
     RAW_BECKE_NAME,
     VECTOR_LABEL_NAMES,
     VECTOR_LABEL_UNITS,
     atomic_dipole_vectors,
     attach_vector_labels,
-    raw_becke_charges,
+    checked_raw_becke_charges,
 )
 from qtaim_gen.source.utils.label_order import (
     build_extra_dataset_info,
+    extract_stored_label_names,
     normalize_label_names,
     resolve_effective_label_names,
 )
 from qtaim_gen.source.utils.scaling import LMDB_MAP_SIZE, _is_metadata
 
-# |sum of raw Becke charges - net charge| above this is counted as a population problem
-CHARGE_SUM_TOL = 0.05
+# a second, loose threshold reported next to charge_sum_tol: it separates garbage
+# populations (missing ECP core, overflow) from ordinary integration error
+LOOSE_SUM_TOL = 0.5
 
 
 def _record(lookup: StructureLookup, mol_name: str):
@@ -68,8 +74,10 @@ def _record(lookup: StructureLookup, mol_name: str):
     return None if raw is None else pickle.loads(raw)
 
 
-def _targets_for_graph(graph, charge_lookup, fuzzy_lookup):
-    """(vectors (n, T, 3) float32, raw Becke q (n,) float64, coverage flags) for one graph."""
+def _targets_for_graph(graph, struct_lookup, charge_lookup, fuzzy_lookup, tol):
+    """Targets for one graph: dict with vec (n, T, 3) float32, q (n,) float64 raw Becke
+    (all NaN unless usable), the charge record, net charge, multiplicity and the
+    raw Becke status fields."""
     atom = graph["atom"]
     n = atom.num_nodes
     if "z" not in atom:
@@ -77,15 +85,16 @@ def _targets_for_graph(graph, charge_lookup, fuzzy_lookup):
     rec_c = _record(charge_lookup, graph.mol_name)
     if rec_c is None:
         raise RuntimeError(f"mol_name {graph.mol_name!r} not found in any charge LMDB")
-    vec = atomic_dipole_vectors(rec_c, n)
+    charge, spin = charge_spin(struct_lookup, graph.mol_name)
     rec_f = _record(fuzzy_lookup, graph.mol_name)
-    q, z_rec = raw_becke_charges(rec_f, n)
+    q, z_rec, status, sum_error = checked_raw_becke_charges(rec_f, n, charge, tol)
     listed = z_rec > 0
     if (z_rec[listed] != atom.z.numpy()[listed]).any():
         raise RuntimeError(
             f"{graph.mol_name!r}: elements in the fuzzy record do not match the graph's atom order"
         )
-    return vec, q, rec_c, rec_f is None
+    return {"vec": atomic_dipole_vectors(rec_c, n), "q": q, "rec_c": rec_c, "charge": charge, "spin": spin,
+            "no_fuzzy": rec_f is None, "status": status, "sum_error": sum_error}
 
 
 def _iter_graph_items(path, desc):
@@ -105,35 +114,44 @@ def _load(value_bytes):
 
 
 def _new_coverage():
-    cov = {"graphs": 0, "atoms": 0, "graphs_no_fuzzy_record": 0, "atoms_raw_becke_nan": 0,
-           "graphs_charge_sum_off": 0, "max_charge_sum_error": 0.0}
+    cov = {"graphs": 0, "atoms": 0, "graphs_no_fuzzy_record": 0, "graphs_raw_becke_missing": 0,
+           "graphs_raw_becke_partial": 0, "graphs_charge_sum_off": 0, "graphs_charge_sum_error_gt_0p5": 0,
+           "atoms_raw_becke_nan": 0, "max_charge_sum_error": 0.0, "max_charge_sum_error_kept": 0.0}
     for name in VECTOR_LABEL_NAMES:
         cov[f"graphs_no_{name}"] = 0
         cov[f"atoms_{name}_nan"] = 0
     return cov
 
 
-def _count(cov, vec, q, no_fuzzy, net_charge):
+def _count(cov, tg):
+    """Add one graph's targets (from _targets_for_graph) to the coverage counters."""
+    vec, q, status, err = tg["vec"], tg["q"], tg["status"], tg["sum_error"]
     cov["graphs"] += 1
     cov["atoms"] += len(q)
-    cov["graphs_no_fuzzy_record"] += int(no_fuzzy)
+    cov["graphs_no_fuzzy_record"] += int(tg["no_fuzzy"])
+    cov["graphs_raw_becke_missing"] += int(status == "missing")
+    cov["graphs_raw_becke_partial"] += int(status == "partial")
+    cov["graphs_charge_sum_off"] += int(status == "sum_off")
     cov["atoms_raw_becke_nan"] += int(np.isnan(q).sum())
     for t, name in enumerate(VECTOR_LABEL_NAMES):
         bad = ~np.isfinite(vec[:, t]).all(axis=1)
         cov[f"atoms_{name}_nan"] += int(bad.sum())
         cov[f"graphs_no_{name}"] += int(bad.all())
-    if np.isfinite(q).all():
-        err = abs(float(q.sum()) - net_charge)
+    if np.isfinite(err):
         cov["max_charge_sum_error"] = max(cov["max_charge_sum_error"], err)
-        cov["graphs_charge_sum_off"] += int(err > CHARGE_SUM_TOL)
+        cov["graphs_charge_sum_error_gt_0p5"] += int(err > LOOSE_SUM_TOL)
+        if status == "ok":
+            cov["max_charge_sum_error_kept"] = max(cov["max_charge_sum_error_kept"], err)
 
 
-def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup):
+def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup, charge_sum_tol=CHARGE_SUM_TOL):
     """Train statistics: one scale per vector target and mean/std of the raw Becke charge.
 
     The vector scale is the RMS component over atoms with a finite vector (no mean
     shift). The raw Becke statistics follow HeteroGraphStandardScalerIterative: NaN
-    counts as 0.0 and every atom counts, population std, guard_std.
+    counts as 0.0 and every atom counts, population std, guard_std. Graphs whose raw
+    Becke charges fail the charge_sum_tol check are NaN before they get here, so a
+    bad population never enters the mean or the std.
     """
     sum_sq = np.zeros(len(VECTOR_LABEL_NAMES))
     n_vec = np.zeros(len(VECTOR_LABEL_NAMES))
@@ -144,8 +162,9 @@ def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup):
             if _is_metadata(k, set()):
                 continue
             g, _ = _load(v)
-            vec, q, _, no_fuzzy = _targets_for_graph(g, charge_lookup, fuzzy_lookup)
-            _count(cov, vec, q, no_fuzzy, charge_spin(struct_lookup, g.mol_name)[0])
+            tg = _targets_for_graph(g, struct_lookup, charge_lookup, fuzzy_lookup, charge_sum_tol)
+            vec, q = tg["vec"], tg["q"]
+            _count(cov, tg)
             for t in range(len(VECTOR_LABEL_NAMES)):
                 ok = np.isfinite(vec[:, t]).all(axis=1)
                 sum_sq[t] += float((vec[ok, t].astype(np.float64) ** 2).sum())
@@ -171,6 +190,7 @@ def fit_label_stats(train_lmdb, struct_lookup, charge_lookup, fuzzy_lookup):
         "raw_becke_mean": mean,
         "raw_becke_std": float(std[0]),
         "raw_becke_sum_x2": q_sum2,
+        "charge_sum_tol": charge_sum_tol,
         "coverage": cov,
     }
 
@@ -232,10 +252,14 @@ def patch_lmdb(
         with src.begin(write=False) as t:
             extra_raw = t.get(b"extra_dataset_info")
             target_raw = t.get(b"target_dict")
+            scaled_raw = t.get(b"scaled")
     finally:
         src.close()
     if target_raw is None:
         raise RuntimeError(f"{src_lmdb}: missing b'target_dict' metadata")
+    # the new label column is written standardized and the order check unscales the old ones
+    if scaled_raw is None or pickle.loads(scaled_raw) is not True:
+        raise ValueError(f"{src_lmdb}: not a scaled graph LMDB (b'scaled' is not True); scale it first")
     target_dict = pickle.loads(target_raw)
     if label_names is None:
         label_names = resolve_effective_label_names(extra_raw, target_raw, context=src_lmdb).get("atom", [])
@@ -258,7 +282,9 @@ def patch_lmdb(
 
     new_names = names + [RAW_BECKE_NAME]
     new_target = {**target_dict, "atom": new_names}
-    extra = build_extra_dataset_info(new_target, extra_raw)
+    # other node types keep their stamped order when there is one, else target_dict's
+    stored_names = extract_stored_label_names(extra_raw) or normalize_label_names(target_dict)
+    extra = build_extra_dataset_info({**stored_names, "atom": new_names}, extra_raw)
     extra["vector_label_names"] = {"atom": list(stats["vector_label_names"])}
     extra["vector_label_scale"] = {"atom": list(stats["vector_label_scale"])}
     extra["vector_label_units"] = VECTOR_LABEL_UNITS
@@ -269,6 +295,7 @@ def patch_lmdb(
     if len(mean) != len(names):
         raise RuntimeError(f"{old_label_scaler}: {len(mean)} atom label columns, LMDB has {len(names)}")
     q_mean, q_std = stats["raw_becke_mean"], stats["raw_becke_std"]
+    tol = stats["charge_sum_tol"]
 
     tmp = dst_lmdb + ".tmp"
     for p in (tmp, tmp + "-lock"):
@@ -298,14 +325,13 @@ def patch_lmdb(
             labels = g["atom"].labels
             if labels.shape[1] != len(names):
                 raise RuntimeError(f"{g.mol_name!r}: {labels.shape[1]} label columns, metadata has {len(names)}")
-            vec, q, rec_c, no_fuzzy = _targets_for_graph(g, charge_lookup, fuzzy_lookup)
+            tg = _targets_for_graph(g, struct_lookup, charge_lookup, fuzzy_lookup, tol)
             if cov["graphs"] < verify_n:
-                _verify_label_order(g, rec_c, names, mean, std, verify_atol)
-            charge, spin = charge_spin(struct_lookup, g.mol_name)
-            _count(cov, vec, q, no_fuzzy, charge)
-            q_scaled = torch.as_tensor((q - q_mean) / q_std, dtype=labels.dtype).unsqueeze(1)
+                _verify_label_order(g, tg["rec_c"], names, mean, std, verify_atol)
+            _count(cov, tg)
+            q_scaled = torch.as_tensor((tg["q"] - q_mean) / q_std, dtype=labels.dtype).unsqueeze(1)
             g["atom"].labels = torch.cat([labels, q_scaled], dim=1)
-            attach_vector_labels(g, vec, charge, spin)
+            attach_vector_labels(g, tg["vec"], tg["charge"], tg["spin"])
             b = serialize_graph(g, ret=True)
             buf.append((k, pickle.dumps({"molecule_graph": b} if is_dict else b, protocol=-1)))
             if len(buf) >= batch_size:

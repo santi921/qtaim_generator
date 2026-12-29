@@ -8,6 +8,7 @@ own scaler: graph by graph, in the label scaler and in the LMDB metadata.
 
 import hashlib
 import pickle
+import shutil
 from pathlib import Path
 
 import lmdb
@@ -29,6 +30,7 @@ from qtaim_gen.source.utils.atom_vector_labels import (
     RAW_BECKE_NAME,
     VECTOR_LABEL_NAMES,
     atomic_dipole_vectors,
+    checked_raw_becke_charges,
     raw_becke_charges,
 )
 from qtaim_gen.source.utils.scaling import _deserialize_graph, _is_metadata, apply_scalers_to_lmdb_inplace
@@ -152,6 +154,26 @@ def test_label_functions_on_a_synthetic_record():
     assert np.isnan(q[1]) and z.tolist() == [8, 0, 17]
     q, z = raw_becke_charges(None, 2)
     assert np.isnan(q).all() and z.tolist() == [0, 0]
+
+
+def test_raw_becke_charges_are_kept_only_for_usable_graphs():
+    full = {"becke_fuzzy_density": {"1_O": 8.5, "2_H": 0.75, "3_H": 0.75, "sum": 10.0}}
+    q, z, status, err = checked_raw_becke_charges(full, 3, 0)
+    assert status == "ok" and err < 1e-12 and z.tolist() == [8, 1, 1]
+    np.testing.assert_allclose(q, [-0.5, 0.25, 0.25])
+    # wrong net charge, a missing ECP core, or the parser's 1e10 overflow value: all NaN
+    for record, charge in ((full, 1), ({"becke_fuzzy_density": {"1_O": 6.5, "2_H": 0.75, "3_H": 0.75}}, 0),
+                           ({"becke_fuzzy_density": {"1_O": 1e10, "2_H": 0.75, "3_H": 0.75}}, 0)):
+        q, _, status, err = checked_raw_becke_charges(record, 3, charge)
+        assert status == "sum_off" and err > 0.05 and np.isnan(q).all()
+    # the parser stores None for a field it could not read: no TypeError, graph unusable
+    q, z, status, err = checked_raw_becke_charges(
+        {"becke_fuzzy_density": {"1_O": 8.5, "2_H": None, "3_H": "garbage"}}, 3, 0)
+    assert status == "partial" and np.isnan(q).all() and np.isnan(err) and z.tolist() == [8, 1, 1]
+    q, _, status, _ = checked_raw_becke_charges({}, 3, 0)
+    assert status == "missing" and np.isnan(q).all()
+    q, _, status, _ = checked_raw_becke_charges(full, 3, 0.04)
+    assert status == "ok" and np.isfinite(q).all()
 
 
 def test_fresh_build_carries_the_raw_values(builds):
@@ -309,3 +331,116 @@ def test_converter_rejects_missing_inputs(tmp_path):
     c["atom_vector_labels"] = True
     with pytest.raises(ValueError, match="atom_vector_labels"):
         GeneralConverter(c)
+
+
+def test_bad_populations_do_not_reach_labels_or_statistics(builds, tmp_path):
+    old, old_dir, _, _ = builds
+    old_scaler = str(old_dir / "label_scaler_iterative.pt")
+    fuzzy = _records(FUZZY)
+    names = sorted(fuzzy)
+    atom = lambda rec: [k for k in rec["becke_fuzzy_density"] if k not in ("sum", "abs_sum")][0]
+    fuzzy[names[0]]["becke_fuzzy_density"][atom(fuzzy[names[0]])] = 1e10
+    fuzzy[names[1]]["becke_fuzzy_density"][atom(fuzzy[names[1]])] = None
+    fuzzy[names[2]]["becke_fuzzy_density"][atom(fuzzy[names[2]])] -= 28.0
+    f_path = _write_records(tmp_path / "fuzzy.lmdb", fuzzy)
+    dst = str(tmp_path / "graphs.lmdb")
+    with _Lookups() as (struct, clk, flk):
+        clean = fit_label_stats(old, struct, clk, flk)
+    with _Lookups(CHARGE, f_path) as (struct, clk, flk):
+        stats = fit_label_stats(old, struct, clk, flk)
+        counts = patch_lmdb(old, dst, struct, clk, flk, stats, old_scaler)
+    assert counts["graphs_charge_sum_off"] == 2 and counts["graphs_raw_becke_partial"] == 1
+    assert counts["graphs_charge_sum_error_gt_0p5"] == 2 and counts["max_charge_sum_error"] > 1e9
+    assert counts["max_charge_sum_error_kept"] < 0.05
+    # the 1e10 and the 28 e never entered the statistics
+    assert stats["raw_becke_std"] <= clean["raw_becke_std"] + 1e-12 and abs(stats["raw_becke_mean"]) < 1.0
+    graphs, _ = _read(dst)
+    for name in names[:3]:
+        assert torch.isnan(graphs[name]["atom"].labels[:, -1]).all()
+        assert torch.isfinite(graphs[name]["atom"].labels[:, :-1]).all()
+    assert torch.isfinite(graphs[names[3]]["atom"].labels).all()
+    assert counts["atoms_raw_becke_nan"] == sum(graphs[n]["atom"].num_nodes for n in names[:3])
+
+
+def _copy_with_meta(src, dst, **meta):
+    shutil.copy2(src, dst)
+    env = lmdb.open(str(dst), subdir=False, map_size=1 << 30)
+    with env.begin(write=True) as t:
+        for k, v in meta.items():
+            t.put(k.encode(), pickle.dumps(v, protocol=-1))
+    env.close()
+    return str(dst)
+
+
+def test_unscaled_source_is_refused(builds, tmp_path):
+    old, old_dir, _, _ = builds
+    src = _copy_with_meta(old, tmp_path / "unscaled.lmdb", scaled=False)
+    with _Lookups() as (struct, clk, flk):
+        stats = fit_label_stats(old, struct, clk, flk)
+        with pytest.raises(ValueError, match="not a scaled graph LMDB"):
+            patch_lmdb(src, str(tmp_path / "out.lmdb"), struct, clk, flk, stats,
+                       str(old_dir / "label_scaler_iterative.pt"))
+    assert not (tmp_path / "out.lmdb").exists()
+
+
+def test_stamped_order_of_other_node_types_is_kept(builds, tmp_path):
+    old, old_dir, _, _ = builds
+    stamp = {"label_names": {"atom": list(TARGETS), "global": ["second", "first"]}, "note": "kept"}
+    src = _copy_with_meta(old, tmp_path / "stamped.lmdb", extra_dataset_info=stamp)
+    dst = str(tmp_path / "out.lmdb")
+    with _Lookups() as (struct, clk, flk):
+        stats = fit_label_stats(old, struct, clk, flk)
+        patch_lmdb(src, dst, struct, clk, flk, stats, str(old_dir / "label_scaler_iterative.pt"))
+    _, meta = _read(dst)
+    info = meta[b"extra_dataset_info"]
+    assert info["label_names"] == {"atom": TARGETS + [RAW_BECKE_NAME], "global": ["second", "first"]}
+    assert info["note"] == "kept" and meta[b"target_dict"]["atom"] == TARGETS + [RAW_BECKE_NAME]
+
+
+def test_raw_becke_target_drops_the_population_inputs(tmp_path):
+    c = _config(tmp_path, vectors=True)
+    c["fuzzy_filter"] = ["becke_fuzzy_density", "elf_fuzzy"]
+    c["keys_data"]["atom"] += ["fuzzy_becke_fuzzy_density"]
+    c["keys_data"]["global"] += ["fuzzy_becke_fuzzy_density_sum"]
+    GeneralConverter(c).process()
+    graphs, meta = _read(tmp_path / "graphs.lmdb")
+    names = meta[b"feature_names"]
+    assert "fuzzy_elf_fuzzy" in names["atom"] and "fuzzy_elf_fuzzy_sum" in names["global"]
+    assert not any("becke_fuzzy_density" in n for n in names["atom"] + names["global"])
+    assert meta[b"target_dict"]["atom"][-1] == RAW_BECKE_NAME and len(graphs) == 4
+    # as an input only (not a target) the population is left alone
+    c = _config(tmp_path / "inputs", vectors=False)
+    c.update(data_inputs=["geom", "charge", "fuzzy"], fuzzy_filter=["becke_fuzzy_density"])
+    c["lmdb_locations"]["fuzzy_lmdb"] = str(FUZZY)
+    GeneralConverter(c).process()
+    _, meta = _read(tmp_path / "inputs" / "graphs.lmdb")
+    assert "fuzzy_becke_fuzzy_density" in meta[b"feature_names"]["atom"]
+
+
+def test_fresh_build_skips_unusable_raw_becke_records(tmp_path):
+    fuzzy = _records(FUZZY)
+    names = sorted(fuzzy)
+    del fuzzy[names[0]]["becke_fuzzy_density"]
+    first = [k for k in fuzzy[names[1]]["becke_fuzzy_density"] if k not in ("sum", "abs_sum")][0]
+    fuzzy[names[1]]["becke_fuzzy_density"][first] -= 10.0
+    f_path = _write_records(tmp_path / "fuzzy.lmdb", fuzzy)
+    c = _config(tmp_path / "skip", vectors=True)
+    c["lmdb_locations"]["fuzzy_lmdb"] = f_path
+    info = GeneralConverter(c).process(return_info=True)
+    graphs, _ = _read(tmp_path / "skip" / "graphs.lmdb")
+    assert set(graphs) == set(names[2:])
+    assert set(names[:2]) <= set(info["fail_log_dict"]["fuzzy_full"])
+    for g in graphs.values():
+        assert torch.isfinite(g["atom"].labels).all()
+
+
+def test_restart_with_a_different_vector_setting_is_refused(tmp_path):
+    c = _config(tmp_path)
+    GeneralConverter(c).process()
+    again = _config(tmp_path)
+    again.update(restart=True, atom_vector_labels=True)
+    with pytest.raises(ValueError, match="atom_vector_labels"):
+        GeneralConverter(again)
+    same = _config(tmp_path)
+    same["restart"] = True
+    GeneralConverter(same).close()

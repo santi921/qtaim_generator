@@ -236,6 +236,14 @@ class TestSchemaCompatibility:
         with pytest.raises(ValueError, match="charge_dipole_global"):
             validate_schema_compatibility(configs)
 
+    def test_mismatched_atom_vector_labels(self):
+        configs = {
+            "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "atom_vector_labels": True},
+            "b": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s"},
+        }
+        with pytest.raises(ValueError, match="atom_vector_labels"):
+            validate_schema_compatibility(configs)
+
     def test_mismatched_bond_cutoff_and_definition(self):
         configs_cutoff = {
             "a": {"keys_data": {}, "keys_target": {}, "bonding_scheme": "s", "bond_cutoff": 0.3},

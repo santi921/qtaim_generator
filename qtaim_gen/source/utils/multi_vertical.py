@@ -169,6 +169,7 @@ _DEFAULTED_SCHEMA_KEYS = (
     ("bonding_scheme", "structural"),
     ("fill_missing_schemes", False),
     ("charge_dipole_global", True),
+    ("atom_vector_labels", False),
     ("bond_cutoff", None),
     ("bond_list_definition", "fuzzy"),
     ("allowed_ring_size", None),
@@ -245,7 +246,7 @@ def validate_schema_compatibility(
                     f"  {name}: {cur_val}"
                 )
         for key, default in _DEFAULTED_SCHEMA_KEYS:
-            if key in ("fill_missing_schemes", "charge_dipole_global"):
+            if key in ("fill_missing_schemes", "charge_dipole_global", "atom_vector_labels"):
                 ref_val = bool(ref_cfg.get(key, default))
                 cur_val = bool(cfg.get(key, default))
             else:
