@@ -207,6 +207,7 @@ def main():
                                     lambda x: np.array([x])),
                  "mbis_jacobian": (ce._mbis_jacobian_matrix, (td, pairs, wfx["coords"], mshell, pop, sig),
                                    lambda x: x[1].toarray())}
+        ref = new = None
         for name, (fn, fargs, values) in calls.items():
             if _on(None, fn, *fargs) is None:
                 continue
@@ -227,6 +228,8 @@ def main():
                     "peak_gb": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else None,
                     "worst_rel": float(np.abs(new - ref).max() / np.abs(ref).max())},
                    f"per call; repeats bit for bit: {repeats}")
+        # the next job's peak memory must not include this job's pair list on the device
+        del calls, fn, fargs, values, ref, new, td, pairs
 
 
 if __name__ == "__main__":

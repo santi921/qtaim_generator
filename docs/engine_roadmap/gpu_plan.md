@@ -378,8 +378,8 @@ the scratch script `jac_proto.py` in `data/engine_test_2026-12/gpu_pilot/`):
     evaluation repeats bit for bit. First device call per job, which is the layout build and
     its upload: 0.03-0.58 s (0.13-4.37 s before H1; 211 atoms 4.37 to 0.58 s).
   - `gpu_e2e_check.py`, 121 jobs, full_set 1: 0 MBIS selection flips (117 default, 4
-    sigma_x1.5), no key or non-float differences; mbis charges as in job 64109500 (3 jobs
-    above 1e-8 e: 6.7e-9... 7.5e-8 e, and the G-D7 job at 3.1e-4 e); other keys within
+    sigma_x1.5), no key or non-float differences; mbis charges as in job 64109500 (above
+    1e-8 e: 2 jobs at 5.6e-8 and 7.5e-8 e, and the G-D7 job at 3.1e-4 e); other keys within
     1.9e-12 e; mbis_fuzzy_density within 2.2e-10 e.
   - MBIS step on the device route, seconds summed per size class, job 64109500 in brackets.
     "density", "Becke" and "fuzzy weights" are the H0 split of what was "rest" before:
@@ -399,8 +399,79 @@ the scratch script `jac_proto.py` in `data/engine_test_2026-12/gpu_pilot/`):
     list is 3.2% of the step, so H4 is not taken [Q3]. Not in the plan: the fuzzy
     integration's weights (`_hirshfeld_mwfn` on the fit's radial tables, 43 s) are the next
     host item.
-- Job 2 (64149668, code at 60dc524: H3 and H5 on the device for the first time, the bench's
-  objective and Jacobian rows, the gate) is submitted.
+- Job 2 (NERSC 64149668, one A100-SXM4-40GB, code at 60dc524: H0-H3 and H5; 1 h 29 min; records
+  `64149668.jsonl`, `64149668.e2e.jsonl`, `nersc_64149668.txt`). Gate met: MBIS step 277 s on
+  the 121-job set (gate 380 s; 504 s before G3c), 0 selection flips, mbis charges within P1b
+  apart from the G-D7 job, every new kernel repeats bit for bit.
+  - Tests on CUDA: 63 passed (the first device run of the Jacobian and Becke tests).
+  - Bench, 12-job ladder, numba at 1 thread against the device, from the summed times:
+
+    | row | cores replaced, summed | min / median / max | largest relative difference | repeats bit for bit |
+    |---|---|---|---|---|
+    | mbis_map, per evaluation | 133 | 67 / 128 / 150 | 4.6e-15 | yes |
+    | mbis_objective, per call | 361 | 19 / 305 / 526 | 9.4e-16 | yes |
+    | mbis_jacobian, per call of `_mbis_jacobian_matrix` | 34 | 15 / 38 / 65 | 1.8e-12 | yes |
+
+    Peak device memory at 211 atoms: 1.98 GB in the objective row, 2.14 GB in the Jacobian row
+    (the map alone 1.95 GB). The map row's own figure in this job (3.15 GB) is a bench
+    artifact, fixed since: the script kept the previous job's pair list alive.
+  - `gpu_e2e_check.py`, 121 jobs, full_set 1: 0 MBIS selection flips (117 default, 4
+    sigma_x1.5), no key or non-float differences. mbis charges: 90 jobs below 1e-12 e, 16 up to
+    1e-10, 11 up to 1e-8, 3 at 2.9e-8 to 3.5e-8 e, and the G-D7 job at 3.1e-4 e. Other keys
+    within 1.9e-12 e. mbis_fuzzy_density below 1e-10 e on 120 jobs and 9.4e-6 e on one
+    (below). The charge-fit cycle count differs on 46 of 121 jobs.
+  - MBIS step on the device route, seconds summed per size class; job 1 (H1, H2) and job
+    64109500 (before G3c) in brackets:
+
+    | atoms | jobs | MBIS step | map | layout | Jacobian | objective | pair list | grid density | Becke | fuzzy weights | rest |
+    |---|---|---|---|---|---|---|---|---|---|---|---|
+    | 2-14 | 55 | 99 (115, 114) | 69 | 1 | 2 | 0 | 1 | 3 | 8 | 4 | 12 |
+    | 15-29 | 48 | 95 (148, 167) | 46 | 3 | 1 | 0 | 5 | 12 | 1 | 17 | 10 |
+    | 30-49 | 13 | 51 (102, 116) | 26 | 2 | 1 | 0 | 3 | 5 | 1 | 10 | 4 |
+    | 50-79 | 4 | 21 (53, 71) | 2 | 2 | 0 | 0 | 3 | 4 | 1 | 8 | 1 |
+    | 103 | 1 | 11 (25, 34) | 1 | 1 | 0 | 0 | 2 | 3 | 0 | 4 | 0 |
+    | all | 121 | 277 (443, 504) | 144 | 8 | 4 | 1 | 14 | 27 | 10 | 43 | 26 |
+
+    Of the 10 s of Becke time, 7.2 s is the first job of the process compiling that kernel
+    (the kernels are compiled once per process). The numba route's MBIS step at 32 threads
+    on the same jobs: 1172 s.
+  - The 8 ladder jobs, device route MBIS step in seconds, before G3c in brackets: 10 atoms 1.3
+    (2.4); 25 atoms 1.8 (4.0); 38 atoms 4.1 (9.6) and 8.4 (16.3); 61 atoms 5.5 (15.6); 73
+    atoms 6.3 (20.6) and 6.7 (28.4); 103 atoms 11.0 (34.4). Against the map's one-core time
+    (bench x calls) the step is now 37 times faster from the sums and 17 times on the four jobs
+    of 61 atoms or more (13 and 5 before); a lower bound on the step's own ratio.
+  - Whole run, 121 jobs, device route at 1 thread: 1411 s (1548 s before G3c). By step: chelpg
+    662, mbis_charge 215, becke 118, ibsi 108, derivatives 103, fuzzy_bond 73, mbis_fuzzy 62,
+    hirshfeld 38. chelpg varied 582-662 s between the three jobs.
+- The one mbis_fuzzy_density difference (NpN6O18 spin 2 WB97M-V X2C-TZVPP, 25 atoms; 9.4e-6 e
+  on Np, mbis_fuzzy_spin 5.0e-8; the mbis charges agree to 3.5e-11 e). Follow-up job 64152952
+  and the workstation (scratch `refit_diag.py`, `refit_jump.py`, `refit_sens.py`):
+  - Each route gives the same value at `MBIS_TOL` 1e-8 and 1e-11 (4.4e-12 and 5.8e-13 e), and
+    the routes stay 9.4e-6 e apart at 1e-11; a second device run is identical. So it is not
+    the convergence floor (P1b).
+  - The fuzzy refit starts from the same shells on both routes (populations within 8.6e-11 e)
+    and ends at two points whose Np shells 5 and 6 differ by 1.7e-4 and 2.3e-4 e. Both are
+    fixed points of the same map: evaluated on the numba route, the plain-map residual is
+    2.1e-11 and 4.5e-12 e, and a Newton step with the fuzzy grid's own Jacobian moves them by
+    3.9e-10 and 2.2e-11 e. The device Jacobian is within 4.0e-13 of the numba one there. On
+    the numba route alone the refit returns to its point from starts perturbed by up to 1e-4
+    relative (within 1.4e-12 e).
+  - The map has a jump between the two points. Along the line from one to the other the
+    residual is linear on each side and jumps at one place, where exactly one term changes
+    inclusion: the outermost Np shell at one grid point 11.62 Bohr from Np (on another atom's
+    grid), the distance at which that shell's term falls below `MBIS_DENCUT`. That point
+    carries 2.3e-7 e; with few terms left that far out, dropping one changes its split among
+    the atoms at once. Each side of the jump has its own fixed point, 1.4e-5 apart in the log
+    parameters.
+  - So this is the numba route's own map (the hard density cutoff, as in Multiwfn), and which
+    side a run lands on depends on roundoff-level history; the device kernels are not the
+    cause. It is the situation of G-D7, here in the fuzzy refit. Whether the G-D7 job has the
+    same origin was not checked.
+- Reading [I]: the MBIS step on the device route is now led by the map kernels on small jobs
+  (144 s, 52%; 0.7 ms per call is launch-bound below about 25 atoms), then the fuzzy
+  integration's weights (43 s), the grid density (27 s) and the pair list (14 s, 5.1% of the
+  step, at the H4 threshold). Outside the MBIS step, chelpg is 47% of the device route's time
+  at 1 thread.
 
 G3c, grounding for the plan (2026-12-29, workstation; host times are indicative, the device is
 an A5000):
