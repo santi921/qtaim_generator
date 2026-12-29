@@ -270,6 +270,55 @@ One commit per step, nothing pushed.
 Answers (2026-12-29): [Q1] (b): F0 only, then G4; F2 and F3 only if G4 shows the node
 device-bound. [Q2] The torch primitive build stays for the CPU device.
 
+## Node-level run: plan (G4, approved 2026-12-29)
+
+Question: how many jobs per node-hour a Perlmutter GPU node (64 cores, 4 A100) gives against
+a CPU node (128 cores) on the same jobs with the same code, and what binds it. Nothing about
+16 workers sharing one A100 has been measured yet: every E above is one process on one GPU.
+
+What exists: `scripts/perf/throughput_nersc.slurm` (one node, `full_runner_parsl_alcf
+--type_runner local`, workers x threads mixes, RSS sampler), `summarize_throughput.py`,
+`compare_trees.py`; the openac 440 list (`actinide_test/sample.txt`). The installed Parsl
+(2026.09.28) places several workers on one GPU when `available_accelerators` is larger than
+the GPU count (contiguous blocks of workers per GPU, `CUDA_VISIBLE_DEVICES` per worker).
+
+Code and scripts:
+
+| item | what |
+|---|---|
+| N1 | Runner: `--device` (the `QTAIM_GEN_DEVICE` value) for `--type_runner local`; `parsl_configs.local_process_config` passes it in the workers' environment and sets `available_accelerators` to the worker count, so the workers are spread over the node's GPUs in equal blocks |
+| N2 | Device memory between jobs: a worker releases torch's cached device memory after each folder (`torch.cuda.empty_cache()`), so 16 processes do not each hold their largest job's pool |
+| N3 | Out of device memory: caught in the dispatch of each device call, which then runs on the numba route (same values within the accepted classes) and counts it in `_meta.device` [Q2] |
+| N4 | `throughput_nersc.slurm`: a GPU variant (`-C gpu`, `-A gen0039_g`, MPS started in the job, mixes 64 x 1 and 32 x 1 on a whole node, 16 x 1 on a quarter node) and a sampler of GPU utilisation and memory every 15 s next to the RSS sampler |
+| N5 | `summarize_throughput.py`: GPU utilisation and device memory from the sampler; per-step seconds per job from timings.json, so the host steps that bind are named |
+
+Runs:
+
+| run | where | what it answers |
+|---|---|---|
+| S1 | workstation (an idle A5000; no MPS) | N1-N3 work: a few local jobs with 2-4 workers on one GPU; outputs against the numba-route tree with `compare_trees.py` |
+| S2 | NERSC shared QOS: 1 A100, 16 physical cores, 16 workers through MPS; the first 110 jobs of the list, full_set 1 | whether 16 workers share an A100: jobs per hour (x 4 for a node), GPU utilisation, device memory per worker, failures; the same without MPS as a control |
+| S3 | NERSC, one whole GPU node (64 x 1, 4 A100, MPS) and one whole CPU node (128 x 1, numba route) at the same commit; openac 440, full_set 1 | the gate |
+
+Measured in S2 and S3: jobs per node-hour over the run and in the steady state, seconds per
+job by step, GPU utilisation, device memory, fallbacks and failures; the GPU tree against the
+CPU tree with `compare_trees.py` (differences within the accepted classes, MBIS selection
+flips counted).
+
+Gate (as in the steps table): go at 2x or more jobs per node-hour than the CPU node, no-go
+below 1x; in between the per-step profile decides what to move next (and whether F2, the
+fused primitive build, is worth taking).
+
+Cost: S2 two quarter-node jobs of about an hour; S3 one GPU node and one CPU node for up to
+3 h each (the CPU run on m4292).
+
+Order: N1-N3 and S1; N4, N5 and S2; then S3 only if S2 shows the sharing works. One commit per
+step, nothing pushed.
+
+Answers (2026-12-29): [Q1] the CPU reference is run fresh in S3, same commit, day and list;
+[Q2] a device call that runs out of device memory falls back to the numba route; [Q3] S2
+before S3.
+
 ## Results
 
 G2, first A100 run (2026-12-28, NERSC job 64092134, gen0039_g shared QOS, one A100-SXM4-40GB,
