@@ -1410,6 +1410,11 @@ def mbis_objective(grel, coords, tmpden, atnums, mshell, pop, sig, block=4096):
     ranks first."""
     amp, dmax, dmax_atom = _mbis_amp_dmax(mshell, pop, sig)
     dmax_atom2 = np.where(dmax_atom < 0, -1.0, dmax_atom**2)
+    device = gpu_device(tmpden.size)
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_mbis
+
+        return gpu_mbis.mbis_objective(grel, coords, tmpden, amp, sig, dmax, dmax_atom2, block, device)
     return float(_mbis_logsum_all(grel, coords, tmpden, mshell, amp, sig, dmax, dmax_atom2, block).sum())
 
 

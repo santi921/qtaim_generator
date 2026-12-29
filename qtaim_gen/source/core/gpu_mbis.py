@@ -1,4 +1,4 @@
-"""The MBIS map on a CUDA device (docs/engine_roadmap/gpu_plan.md, G3b).
+"""The MBIS map and objective on a CUDA device (docs/engine_roadmap/gpu_plan.md, G3b, G3c).
 
 charge_engine._mbis_map_blocks summed over its blocks, as single-pass numba-cuda kernels with
 no large temporaries and no scatter-add:
@@ -10,6 +10,9 @@ no large temporaries and no scatter-add:
            shell
   _sums    one thread per (group of MBIS_GROUP pieces, column), then per (atom, column): an
            atom's pieces in order
+
+  _logterm the objective (charge_engine.mbis_objective): one thread per grid point, w ln(rho0)
+           over every atom; _sums then adds each block of points in order
 
 Every sum has a fixed order that depends only on the pair list, so an evaluation repeats bit
 for bit on one device. The order differs from the numba route's (per block of points), so the
@@ -111,6 +114,41 @@ def _sums(start, end, src, dst):
     dst[q, c] = acc
 
 
+@cuda.jit
+def _logterm(grel, atcoords, w, amp, sig, dmax, dmax_atom2, term):
+    """term[ip, 0] = w ln(rho0) at flat point ip (centre * len(grel) + point), rho0 over every
+    atom's shells with charge_engine._mbis_logsum_all's cutoffs; 0 where w is not above 1e-14."""
+    ip = cuda.grid(1)
+    if ip >= term.shape[0]:
+        return
+    wv = w[ip]
+    if not wv > 1e-14:
+        term[ip, 0] = 0.0
+        return
+    m = grel.shape[0]
+    c = ip // m
+    i = ip - c * m
+    x = grel[i, 0] + atcoords[c, 0]
+    y = grel[i, 1] + atcoords[c, 1]
+    z = grel[i, 2] + atcoords[c, 2]
+    rho0 = 0.0
+    for j in range(atcoords.shape[0]):
+        dx = x - atcoords[j, 0]
+        dy = y - atcoords[j, 1]
+        dz = z - atcoords[j, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if d2 > dmax_atom2[j]:
+            continue
+        d = math.sqrt(d2)
+        for k in range(NS):
+            if d > dmax[j, k]:
+                continue
+            t = amp[j, k] * math.exp(-d / sig[j, k])
+            if t >= DENCUT:
+                rho0 += t
+    term[ip, 0] = wv * math.log(max(rho0, 1e-300))
+
+
 def _cut(ptr, size):
     """Each range ptr[i]:ptr[i + 1] cut into runs of `size` (the last one shorter): the range
     of every run, its start and end, and the runs of each range as a pointer array."""
@@ -175,15 +213,25 @@ def _evaluate(a, w, amp, sig, dmax, dmax_atom, share, partial, grouped, total):
     _launch(_sums, total.shape[0] * total.shape[1], 64, a["atom_start"], a["atom_end"], grouped, total)
 
 
+def _objective(grel, coords, w, amp, sig, dmax, dmax_atom2, start, end, term, part):
+    """part[b, 0] = the sum of w ln(rho0) over the points start[b]:end[b], in point order."""
+    _launch(_logterm, term.shape[0], 256, grel, coords, w, amp, sig, dmax, dmax_atom2, term)
+    _launch(_sums, part.shape[0], 128, start, end, term, part)
+
+
+def _check_device(device):
+    index = torch.device(device).index
+    if (torch.cuda.current_device() if index is None else index) != cuda.get_current_device().id:
+        raise ValueError(f"QTAIM_GEN_DEVICE={device}: the MBIS kernels run on CUDA device "
+                         f"{cuda.get_current_device().id}; choose the GPU with CUDA_VISIBLE_DEVICES")
+
+
 class _MbisLayout:
     """Device copy of a pair list's _layout arrays, the weights and the work arrays, with the
     views the kernels run on."""
 
     def __init__(self, tmpden, pairs, device):
-        index = torch.device(device).index
-        if (torch.cuda.current_device() if index is None else index) != cuda.get_current_device().id:
-            raise ValueError(f"QTAIM_GEN_DEVICE={device}: the MBIS map runs on CUDA device "
-                             f"{cuda.get_current_device().id}; choose the GPU with CUDA_VISIBLE_DEVICES")
+        _check_device(device)
         nat, npts = tmpden.shape[0], len(pairs[0]) - 1
         self.device = device
         self.tensors = {k: torch.tensor(v, device=device) for k, v in _layout(pairs, nat).items()}
@@ -221,3 +269,29 @@ def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
               v["grouped"], v["total"])
     total = lay.tensors["total"].cpu().numpy()
     return np.ascontiguousarray(total[:, :NS]), np.ascontiguousarray(total[:, NS:])
+
+
+def mbis_objective(grel, coords, tmpden, amp, sig, dmax, dmax_atom2, block, device="cuda"):
+    """charge_engine.mbis_objective's sum on a CUDA device: w ln(rho0) per point, added per
+    block of `block` points in point order on the device and over the blocks on the host,
+    the numba route's order."""
+    w = None
+    with _LOCK:
+        for lay in _LAYOUTS.values():
+            if lay.tmpden() is tmpden and str(lay.device) == str(device):
+                w = lay.w
+    if w is None:
+        _check_device(device)
+        w = torch.tensor(tmpden.reshape(-1), device=device)
+    npts = tmpden.size
+    start = torch.arange(0, npts, block, device=device)
+    end = torch.clamp(start + block, max=npts)
+    term = torch.empty((npts, 1), dtype=torch.float64, device=device)
+    part = torch.empty((len(start), 1), dtype=torch.float64, device=device)
+    table = [torch.tensor(np.ascontiguousarray(a, dtype=np.float64), device=device)
+             for a in (grel, coords, amp, sig, dmax, dmax_atom2)]
+    grel_v, coords_v, *rest = (cuda.as_cuda_array(t, sync=False) for t in table)
+    _objective(grel_v, coords_v, cuda.as_cuda_array(w, sync=False), *rest,
+               *(cuda.as_cuda_array(t, sync=False) for t in (start, end, term, part)))
+    return float(part.cpu().numpy()[:, 0].sum())
+
