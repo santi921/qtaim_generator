@@ -12,7 +12,7 @@ Only completions logged during this run count (gbw_analysis.log is appended to b
 Also the mean seconds per job of each timings.json entry of 1 s or more; and for a GPU-route
 run (throughput_nersc_gpu.slurm): the mean utilisation of the GPUs over the steady state and
 the largest memory in use on one GPU, from gpu.log, and the jobs in which a device call fell
-back to the numba route for lack of device memory (charge.json _meta.device).
+back to the numba route for lack of device memory (provenance.json).
 """
 
 import json
@@ -76,11 +76,16 @@ def gpu_stats(path, lo, hi):
 
 def job_stats(folders):
     """Mean seconds per job of every timings.json entry (those of 1 s or more), and the jobs
-    with a device call that fell back to the numba route."""
-    sums, n, fell_back = {}, 0, 0
+    in which a device call of an engine fell back to the numba route (provenance.json,
+    engines.<engine>.device.out_of_memory). The results sit in the job folder or, after
+    --move_results, in its generator/ folder."""
+    sums, n, fell_back, calls = {}, 0, 0, {}
     for dp in folders:
+        for base in (os.path.join(dp, "generator"), dp):
+            if os.path.exists(os.path.join(base, "timings.json")):
+                break
         try:
-            with open(os.path.join(dp, "timings.json")) as f:
+            with open(os.path.join(base, "timings.json")) as f:
                 timings = json.load(f)
         except (OSError, ValueError):
             continue
@@ -89,13 +94,19 @@ def job_stats(folders):
             if isinstance(v, (int, float)):
                 sums[k] = sums.get(k, 0.0) + v
         try:
-            with open(os.path.join(dp, "charge.json")) as f:
-                fell_back += bool(((json.load(f).get("_meta") or {}).get("device") or {}).get("out_of_memory"))
+            with open(os.path.join(base, "provenance.json")) as f:
+                engines = json.load(f).get("engines") or {}
         except (OSError, ValueError, AttributeError):
-            pass
+            continue
+        names = {c for e in engines.values() if isinstance(e, dict)
+                 for c in (e.get("device") or {}).get("out_of_memory") or []}
+        fell_back += bool(names)
+        for c in names:
+            calls[c] = calls.get(c, 0) + 1
     out = {f"mean_s_{k}": round(v / n, 1) for k, v in sorted(sums.items(), key=lambda kv: -kv[1]) if v / n >= 1.0}
     if fell_back:
         out["jobs_with_device_fallback"] = fell_back
+        out["fallback_calls"] = ",".join(f"{c}:{k}" for c, k in sorted(calls.items()))
     return out
 
 
