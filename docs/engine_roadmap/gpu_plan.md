@@ -327,6 +327,56 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G3c, H0-H3 and the Jacobian prototype (2026-12-29; local, and NERSC job 64146358, one
+A100-SXM4-40GB, code at 6de9855, 7 min; records `64146358.jac.jsonl`, `nersc_64146358.txt` and
+the scratch script `jac_proto.py` in `data/engine_test_2026-12/gpu_pilot/`):
+
+- H0, H1, H2 and H3 are in the branch (f03db26, 6de9855, 3689c17). Local checks, no GPU (the
+  workstation A5000s went into use during the day): tests/test_gpu_mbis.py 3 passed, 2 skipped
+  (layout arrays equal the argsort construction; objective and Jacobian sums under the
+  simulator within 1e-12 and 1e-11); the five engine suites with both GPU test files 124
+  passed, 2 skipped on the numba route, 91 passed with `QTAIM_GEN_DEVICE=cpu`;
+  `charge_engine.run` on the numba route byte-identical to trunk (a34ac4b) at full_set 0 and 1
+  with Fukui. H1 and H2 also passed tests/test_gpu_mbis.py on an idle A5000 (5 passed) before
+  it was taken; H3's device test has not run yet.
+- Jacobian prototype on the 12-job ladder, `_mbis_jac_blocks` on one EPYC core against the
+  dense-row products, after 20 map iterations from the fitted guess. Seconds per call:
+
+  | job | atoms | shells | points (M) | numba | device, 2^22 / 2^23 / 2^24 elements per block |
+  |---|---|---|---|---|---|
+  | PuNO5Cl3 TZVPD | 10 | 27 | 0.17 | 1.72 (first call) | 0.002 / 0.003 / 0.003 |
+  | NpN6O18 TZVPP | 25 | 54 | 0.43 | 0.31 | 0.008 / 0.008 / 0.007 |
+  | CmC16N8S8 TZVP | 38 | 93 | 0.65 | 0.97 | 0.021 / 0.020 / 0.019 |
+  | CmC16N8S8 TZVPP | 38 | 93 | 0.65 | 0.99 | 0.021 / 0.020 / 0.019 |
+  | BkC28H32 TZVPP | 61 | 94 | 1.05 | 2.83 | 0.039 / 0.032 / 0.031 |
+  | AmC27N2H42I SVP | 73 | 111 | 1.26 | 3.36 | 0.058 / 0.045 / 0.041 |
+  | NpC27N2H42I TZVPP | 73 | 111 | 1.26 | 3.51 | 0.058 / 0.045 / 0.041 |
+  | NpSi6C33H63 TZVP | 103 | 153 | 1.77 | 4.70 | 0.095 / 0.081 / 0.073 |
+  | AmC58H52N2S4 TZVP | 118 | 195 | 2.03 | 5.05 | 0.151 / 0.121 / 0.115 |
+  | UC58H52N2S4 TZVPP | 118 | 195 | 2.03 | 5.02 | 0.150 / 0.120 / 0.114 |
+  | UC72H60N3P6Se6 SVP | 148 | 258 | 2.55 | 6.87 | 0.289 / 0.259 / 0.196 |
+  | UC84N3H114O9 SVP | 211 | 312 | 3.63 | 12.05 | 0.442 / 0.374 / 0.343 |
+
+  | elements per block | cores replaced, summed (11 jobs, without the first) | min / median / max | peak device memory | first call, largest |
+  |---|---|---|---|---|
+  | 2^22 | 34 | 24 / 46 / 72 | 0.11 GB | 0.62 s |
+  | 2^23 | 41 | 26 / 49 / 90 | 0.21 GB | 0.37 s |
+  | 2^24 | 46 | 35 / 51 / 92 | 0.36 GB | 0.34 s |
+
+  Every call repeats bit for bit (3 calls per setting). Against the numba sums: blocks within
+  9.1e-13 of the largest entry, dg within 1.2e-12. Entries of atom pairs the numba route leaves
+  out are exactly 0 (at 211 atoms 32085 of 44521 ordered atom pairs are in reach). 2^23 is the
+  setting in the branch (`JAC_ELEMENTS`): 2^24 is 12% faster for 0.15 GB more.
+- Objective, same job: numba at 1 thread 16.4 s summed over the 12 jobs, the kernel 0.034 s
+  (0.002-0.006 s per call); largest relative difference 4.7e-16.
+- `gpu_kernel_bench.py` now also reports `mbis_objective` and `mbis_jacobian` rows (one call of
+  `mbis_objective` and of `_mbis_jacobian_matrix` through the switch, second calls).
+- Pending: job 1 (64146354: the tests on CUDA, the map bench, `gpu_e2e_check.py` on the 121
+  jobs with H1 and H2 and the H0 split) was running when the NERSC certificate expired
+  (2026-12-29 09:36); its results are on NERSC scratch (`logs/g3c_job1_64146354.out`,
+  `out/64146354.jsonl`, `out/64146354.e2e.jsonl`). Job 2 (H3 on the device, the gate) is not
+  submitted.
+
 G3c, grounding for the plan (2026-12-29, workstation; host times are indicative, the device is
 an A5000):
 

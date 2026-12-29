@@ -9,7 +9,8 @@ and its peak device memory.
 
 Passes, as the charge engine calls them: density = density_pass with 4 Fukui columns (full_set 0);
 elf = density_derivatives(elf_only, 4 phi2 columns) (full_set 1); hessian = density_derivatives()
-(CP properties, full_set 2); mbis_map = one evaluation of the MBIS map (_mbis_cycle).
+(CP properties, full_set 2); mbis_map = one evaluation of the MBIS map (_mbis_cycle);
+mbis_objective and mbis_jacobian = one call of mbis_objective and of _mbis_jacobian_matrix.
 """
 
 import argparse
@@ -199,6 +200,33 @@ def main():
                 "peak_gb": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else None, "worst_rel": worst},
                f"per evaluation; {len(pairs[1])} pairs; first device call {t_setup:.2f} s; "
                f"repeats bit for bit: {repeats}")
+
+        # the objective and the Jacobian at the parameters the iteration reached; second calls
+        mgrid = ce.multiwfn_atom_grid(*ce.mbis_grid_size(wfx["atnums"]), 10.0)[0]
+        calls = {"mbis_objective": (ce.mbis_objective, (mgrid, wfx["coords"], td, wfx["atnums"], mshell, pop, sig),
+                                    lambda x: np.array([x])),
+                 "mbis_jacobian": (ce._mbis_jacobian_matrix, (td, pairs, wfx["coords"], mshell, pop, sig),
+                                   lambda x: x[1].toarray())}
+        for name, (fn, fargs, values) in calls.items():
+            if _on(None, fn, *fargs) is None:
+                continue
+            t0 = time.perf_counter()
+            ref = values(_on(None, fn, *fargs))
+            t_ref = time.perf_counter() - t0
+            _on(device, fn, *fargs)
+            _sync(device)
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
+            t0 = time.perf_counter()
+            new = values(_on(device, fn, *fargs))
+            _sync(device)
+            t_dev = time.perf_counter() - t0
+            repeats = bool(np.array_equal(values(_on(device, fn, *fargs)), new))
+            report({**base, "pass": name, "numba_s": t_ref, "device_s": t_dev, "primitives_share": 0.0,
+                    "to_host_share": 0.0, "repeats_bitwise": repeats,
+                    "peak_gb": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else None,
+                    "worst_rel": float(np.abs(new - ref).max() / np.abs(ref).max())},
+                   f"per call; repeats bit for bit: {repeats}")
 
 
 if __name__ == "__main__":
