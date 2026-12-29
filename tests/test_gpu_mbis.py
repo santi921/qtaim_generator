@@ -89,6 +89,33 @@ def test_kernels_match_the_numba_route_under_the_simulator():
     assert "simulated pairs" in done.stdout
 
 
+def test_layout_sorts_the_pairs_by_atom_in_point_order():
+    """_layout's by-atom arrays against a stable argsort, on a fixture's pair list and on one
+    with points without pairs and an atom without pairs."""
+    from qtaim_gen.source.core import gpu_mbis as gm
+
+    rng = np.random.default_rng(0)
+    counts = rng.integers(0, 4, 500)
+    pptr = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    pj = rng.choice([0, 1, 3, 4], pptr[-1]).astype(np.int32)
+    cases = [((pptr, pj, rng.random(pptr[-1]), 3), 6), ((np.zeros(4, dtype=np.int64), pj[:0], np.empty(0), 0), 2)]
+    td, pairs, _ = _problem(NAMES[0], SMALL_GRID)
+    cases.append((pairs, td.shape[0]))
+    for (pptr, pj, pd, most), nat in cases:
+        a = gm._layout((pptr, pj, pd, most), nat, 16, 4)
+        order = np.argsort(pj, kind="stable")
+        point = np.repeat(np.arange(len(pptr) - 1), np.diff(pptr))
+        assert np.array_equal(a["sd"], pd[order]) and np.array_equal(a["sp"], point[order])
+        assert a["sp"].dtype == np.int32 and a["sd"].dtype == np.float64
+        atom_ptr = np.concatenate([[0], np.cumsum(np.bincount(pj, minlength=nat))])
+        for j in range(nat):  # an atom's pieces cover its range, in order
+            mine = a["piece_atom"] == j
+            assert a["piece_end"][mine].sum() - a["piece_start"][mine].sum() == atom_ptr[j + 1] - atom_ptr[j]
+            if mine.any():
+                assert a["piece_start"][mine][0] == atom_ptr[j] and a["piece_end"][mine][-1] == atom_ptr[j + 1]
+                assert np.array_equal(a["piece_start"][mine][1:], a["piece_end"][mine][:-1])
+
+
 def test_the_map_stays_on_the_numba_route_off_cuda(monkeypatch):
     from qtaim_gen.source.core import charge_engine as ce
 

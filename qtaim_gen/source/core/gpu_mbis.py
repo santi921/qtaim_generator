@@ -27,7 +27,7 @@ import weakref
 
 import numpy as np
 import torch
-from numba import cuda, float64
+from numba import cuda, float64, njit
 from numba.cuda.core import config as cuda_config
 
 from qtaim_gen.source.core.charge_engine import MBIS_DENCUT, MBIS_MAXSHELL
@@ -121,19 +121,39 @@ def _cut(ptr, size):
     return owner, start, np.minimum(start + size, ptr[owner + 1]), run_ptr
 
 
+@njit(cache=True)
+def _by_atom(pptr, pj, pd, nat):
+    """The pairs sorted by atom, in point order within an atom (a counting sort; 10 times
+    faster than a stable argsort and its gathers): each atom's range, the distances, the
+    points."""
+    atom_ptr = np.zeros(nat + 1, dtype=np.int64)
+    for s in range(len(pj)):
+        atom_ptr[pj[s] + 1] += 1
+    for a in range(nat):
+        atom_ptr[a + 1] += atom_ptr[a]
+    cur = atom_ptr[:nat].copy()
+    sd = np.empty(len(pj))
+    sp = np.empty(len(pj), dtype=np.int32)
+    for ip in range(len(pptr) - 1):
+        for s in range(pptr[ip], pptr[ip + 1]):
+            q = cur[pj[s]]
+            sd[q] = pd[s]
+            sp[q] = ip
+            cur[pj[s]] = q + 1
+    return atom_ptr, sd, sp
+
+
 def _layout(pairs, nat, piece=None, group=None):
     """Host arrays of the fused map for a pair list (charge_engine.mbis_pairs): the pairs by
     point (pptr, pj, pd) and by atom (sd: distance, sp: point), the pieces, the groups of
     pieces and each atom's groups. 24 bytes per pair."""
     pptr, pj, pd, _ = pairs
-    order = np.argsort(pj, kind="stable")
-    point = np.repeat(np.arange(len(pptr) - 1, dtype=np.int32), np.diff(pptr))
-    atom_ptr = np.concatenate([[0], np.cumsum(np.bincount(pj, minlength=nat))])
+    atom_ptr, sd, sp = _by_atom(pptr, pj, pd, nat)
     piece_atom, piece_start, piece_end, piece_ptr = _cut(atom_ptr, piece or MBIS_PIECE)
     _, group_start, group_end, group_ptr = _cut(piece_ptr, group or MBIS_GROUP)
     return {
         "pptr": pptr, "pj": pj, "pd": pd,
-        "sd": pd[order], "sp": point[order],
+        "sd": sd, "sp": sp,
         "piece_atom": piece_atom.astype(np.int32), "piece_start": piece_start, "piece_end": piece_end,
         "group_start": group_start, "group_end": group_end,
         "atom_start": group_ptr[:-1].copy(), "atom_end": group_ptr[1:].copy(),

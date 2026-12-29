@@ -1,7 +1,8 @@
 """charge_engine.run on the numba route and on the QTAIM_GEN_DEVICE route, per wavefunction
 (GPU plan, the G3 gate): the MBIS selection on both, the largest difference of every stored
 number by key, the run's timings on both routes, and where the MBIS time goes on each (map
-evaluations, Jacobian, objective, pair list, device layout).
+evaluations, Jacobian, objective, pair list, device layout, and inside the MBIS step the grid
+density, the Becke weights and the fuzzy integration's weights).
 
     python scripts/perf/gpu_e2e_check.py --device cuda --list wfx.txt --full_set 1 --out e2e.jsonl
 
@@ -20,6 +21,8 @@ import numpy as np
 from qtaim_gen.source.core import charge_engine as ce
 
 MBIS_PARTS = {"map": "_mbis_cycle", "jacobian": "_mbis_jacobian", "objective": "mbis_objective", "pairs": "mbis_pairs"}
+# counted only inside the MBIS step: run() calls these for other steps too
+MBIS_STEP_PARTS = {"density": "density", "becke": "_becke", "weights": "_hirshfeld_mwfn"}
 
 
 def _numbers(obj, path=()):
@@ -44,12 +47,47 @@ def _counted(fn, rec):
     return wrapper
 
 
+def _in_step(fn, rec, left):
+    """_counted while left[0] is not 0: -1 from the MBIS grid to the fit's radial tables, then
+    the number of weight evaluations (one per atom) the fuzzy integration still makes. A call
+    the function makes to itself is part of the outer one."""
+    busy = [False]
+
+    def wrapper(*args, **kwargs):
+        if busy[0] or not left[0]:
+            return fn(*args, **kwargs)
+        busy[0] = True
+        t0 = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            busy[0] = False
+            rec[0] += 1
+            rec[1] += time.perf_counter() - t0
+            if left[0] > 0:
+                left[0] -= 1
+    return wrapper
+
+
+def _marker(fn, left, value):
+    def wrapper(*args, **kwargs):
+        left[0] = value(*args)
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 def _run(path, full_set, device, threads):
     """ce.run on one route: (result, seconds, {part: [calls, seconds]} of the MBIS functions)."""
-    split = {name: [0, 0.0] for name in MBIS_PARTS}
-    saved = {attr: getattr(ce, attr) for attr in MBIS_PARTS.values()}
+    split = {name: [0, 0.0] for name in (*MBIS_PARTS, *MBIS_STEP_PARTS)}
+    saved = {attr: getattr(ce, attr) for attr in (*MBIS_PARTS.values(), *MBIS_STEP_PARTS.values(),
+                                                  "mbis_grid_size", "mbis_radial_tables")}
     for name, attr in MBIS_PARTS.items():
         setattr(ce, attr, _counted(saved[attr], split[name]))
+    left = [0]
+    for name, attr in MBIS_STEP_PARTS.items():
+        setattr(ce, attr, _in_step(saved[attr], split[name], left))
+    ce.mbis_grid_size = _marker(saved["mbis_grid_size"], left, lambda atnums: -1)
+    ce.mbis_radial_tables = _marker(saved["mbis_radial_tables"], left, lambda mshell, pop, sig: len(mshell))
     layout = None
     if device and device.startswith("cuda"):
         from qtaim_gen.source.core import gpu_mbis
@@ -83,7 +121,8 @@ def main():
     out = open(args.out, "a") if args.out else None
     print("job | atoms | selection numba / device | flip | mbis charge, largest difference e | "
           "largest other difference (key) | numba s (threads) | device route s (1 thread) | "
-          "device route MBIS: map calls / map s / jacobian s / objective s / pairs s / layout s")
+          "device route MBIS: map calls / map s / jacobian s / objective s / pairs s / layout s / "
+          "grid density s / becke s / fuzzy weights s")
     with open(args.list) as f:
         paths = [line.strip() for line in f if line.strip() and not line.startswith("#")]
     for path in paths:
@@ -113,7 +152,8 @@ def main():
         print(f"{job} | {rec['atoms']} | {sel[0]} / {sel[1]} | {rec['flip']} | {worst.get('mbis', float('nan')):.1e} | "
               f"{other[0]:.1e} ({other[1]}) | {t_ref:.1f} ({args.ref_threads}) | {t_new:.1f} | "
               f"{s['map'][0]} / {s['map'][1]:.1f} / {s['jacobian'][1]:.1f} / {s['objective'][1]:.1f} / "
-              f"{s['pairs'][1]:.1f} / {s.get('layout', [0, 0.0])[1]:.1f}" + (" | KEYS OR NON-FLOATS DIFFER" if mismatch else ""),
+              f"{s['pairs'][1]:.1f} / {s.get('layout', [0, 0.0])[1]:.1f} / {s['density'][1]:.1f} / "
+              f"{s['becke'][1]:.1f} / {s['weights'][1]:.1f}" + (" | KEYS OR NON-FLOATS DIFFER" if mismatch else ""),
               flush=True)
         if out:
             out.write(json.dumps(rec) + "\n")
