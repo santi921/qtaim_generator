@@ -43,6 +43,14 @@ from qtaim_gen.source.utils.lmdbs import (
     DROPPED_QTAIM_FIELDS,
 )
 from qtaim_gen.source.core.parse_orca import ORCA_PARSER_VERSION
+from qtaim_gen.source.utils.atom_vector_labels import (
+    RAW_BECKE_NAME,
+    VECTOR_LABEL_NAMES,
+    VECTOR_LABEL_UNITS,
+    atomic_dipole_vectors,
+    attach_vector_labels,
+    raw_becke_charges,
+)
 from qtaim_gen.source.utils.label_order import (
     build_extra_dataset_info,
     resolve_effective_label_names,
@@ -2114,6 +2122,20 @@ class GeneralConverter(Converter):
                 f"in lmdb_locations ({list(available_lmdbs)})"
             )
 
+        # Atomic dipole vectors on atom.vec_labels plus raw net charge / multiplicity on the
+        # global store (utils/atom_vector_labels.py)
+        self.atom_vector_labels = bool(config_dict.get("atom_vector_labels", False))
+        # charge_becke_raw = Z - becke_fuzzy_density is derived from the fuzzy record whenever
+        # keys_data lists it; a fuzzy_filter of [] reads the record without adding fuzzy inputs
+        self._derive_raw_becke = RAW_BECKE_NAME in self.keys_data["atom"]
+        for needed, why in (("charge", self.atom_vector_labels), ("fuzzy", self._derive_raw_becke)):
+            if why and needed not in self.data_inputs:
+                self.close()
+                raise ValueError(
+                    f"{'atom_vector_labels' if needed == 'charge' else RAW_BECKE_NAME} needs "
+                    f"'{needed}' in data_inputs ({self.data_inputs})"
+                )
+
     @staticmethod
     def _is_closed_shell_spin_feature(feat_key: str) -> bool:
         """True for spin-only descriptors that are physically 0.0 on RKS singlets (spin == 1)."""
@@ -2149,6 +2171,13 @@ class GeneralConverter(Converter):
             for fk in self.keys_data.get("global", ()):
                 if self._is_closed_shell_spin_feature(fk):
                     global_feats.setdefault(fk, 0.0)
+
+    def _extra_dataset_info_bytes(self) -> bytes:
+        info = build_extra_dataset_info(self.keys_target, self._existing_extra_raw)
+        if self.atom_vector_labels:
+            info["vector_label_names"] = {"atom": list(VECTOR_LABEL_NAMES)}
+            info["vector_label_units"] = VECTOR_LABEL_UNITS
+        return pickle.dumps(info, protocol=-1)
 
     def _build_graph_for_key(
         self,
@@ -2192,6 +2221,9 @@ class GeneralConverter(Converter):
             logging.error(f"Error parsing structure for key {key_str}: {e}")
             failures["structure"].append(key_str)
             return (key_str, None, failures)
+
+        dict_charge_raw = None
+        dict_fuzzy_raw = None
 
         # Charge data
         if "charge" in self.data_inputs:
@@ -2253,6 +2285,10 @@ class GeneralConverter(Converter):
                             atom_feats[atom_idx].update(fuzzy_feats)
                         else:
                             atom_feats[atom_idx] = fuzzy_feats
+                    if self._derive_raw_becke:
+                        q_raw, _ = raw_becke_charges(dict_fuzzy_raw, global_feats["n_atoms"])
+                        for atom_idx, q in enumerate(q_raw):
+                            atom_feats[atom_idx][RAW_BECKE_NAME] = float(q)
                 else:
                     failures["fuzzy_full"].append(key_str)
                     if self.missing_data_strategy == "skip":
@@ -2419,6 +2455,14 @@ class GeneralConverter(Converter):
                 include_locs=index_dict["include_locs"],
                 exclude_locs=index_dict["exclude_locs"],
             )
+
+            if self.atom_vector_labels:
+                attach_vector_labels(
+                    graph,
+                    atomic_dipole_vectors(dict_charge_raw, global_feats["n_atoms"]),
+                    global_feats["charge"],
+                    global_feats["spin"],
+                )
 
             return (key_str, graph, failures)
         except Exception as e:

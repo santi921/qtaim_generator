@@ -144,6 +144,8 @@ The converter classes in `core/converter.py` transform raw LMDB data into DGL he
 
 Converters are driven by JSON config files (see `scripts/helpers/configs_converter/`). Key config params: `bonding_scheme`, `bond_list_definition`, `bond_cutoff`, `charge_filter`, `fuzzy_filter`.
 
+**Atom vector labels** (`utils/atom_vector_labels.py`): `atom_vector_labels: true` on `GeneralConverter` attaches the atomic dipoles from `charge.lmdb` as `atom.vec_labels` (n_atoms, 2, 3; a.u.; order hirshfeld, becke; NaN = missing; never standardized) and the raw net charge / multiplicity as `global.net_charge` / `global.spin_multiplicity`. Listing `charge_becke_raw` in `keys_data` / `keys_target` derives Z - `becke_fuzzy_density` (needs `fuzzy` in `data_inputs`; `fuzzy_filter: []` reads the record without adding fuzzy inputs). Existing scaled graph LMDBs get the same additions from `scripts/helpers/patch_atom_vector_labels.py`, which writes a new LMDB, verifies the label column order against `charge.lmdb` and stores its metadata inside `extra_dataset_info`.
+
 Sharding is supported for large datasets — process in chunks, then merge. See `docs/SHARDING_GUIDE.md`.
 
 **Train/test splitting** is supported via `--split` flag on `generator-to-embed`. Supports random and composition-based (molecular formula) splitting. Scalers are fit on the train split only to prevent data leakage. Split config params (`split_method`, `split_ratios`, `split_seed`) go in the converter JSON config. Splitting and sharding are mutually exclusive. See `utils/splits.py` for the split logic.
