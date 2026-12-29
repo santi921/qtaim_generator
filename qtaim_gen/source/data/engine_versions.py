@@ -24,7 +24,7 @@ from qtaim_gen.source.data.multiwfn import (
     SURFACE_ENGINE_ROUTINES,
 )
 
-ENGINE_VERSION = 11
+ENGINE_VERSION = 12
 
 # the sub-engine that produces each engine routine: the "by" of its provenance entry
 ROUTINE_ENGINE = {
@@ -71,6 +71,13 @@ ENGINE_CHANGES = {
                  "estimated distance to the fixed point is below 1e-8 e / 1e-8 relative, instead of the "
                  "per-step change (which left slow actinide fits up to 3.3e-5 e short); the fuzzy refit "
                  "reuses the charge fit's Jacobian"},
+    12: {"added": frozenset(), "changed": frozenset(MBIS_FAMILY),
+         "note": "MBIS: the fuzzy refit's plain fallback stops (rule \"stalled\", counted as converged) when "
+                 "the charges' extrapolated remaining move is below 1e-4 e; a check fit without fallback "
+                 "whose objective is below the best converged fit at evaluation 200 is dropped (rule "
+                 "\"dropped\"); a distance stop on a borrowed Jacobian needs a fresh-Jacobian step to "
+                 "confirm it; a check fit borrows the default fit's Jacobian only when their shell "
+                 "layouts match"},
 }
 
 

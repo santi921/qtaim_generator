@@ -677,6 +677,76 @@ def test_mbis_chunked_fallback_matches_plain_without_merges(monkeypatch):
     assert all(np.array_equal(a, b) for a, b in zip(plain[0][:4], chunked[0][:4]))
 
 
+def test_mbis_fallback_stops_a_stalled_fit(monkeypatch):
+    """Plain fallback stopped with rule "stalled" (counted as converged) at the end of
+    the third chunk, the first that has a previous equal-length chunk: when the charges
+    hold still, or when the charge-move and per-step-change rates leave less than
+    MBIS_STALL_LEFT for the charges to move. A steady charge drift, or a charge still
+    far from its fixed point, runs on to the cap. Without stall (the charge-grid fits)
+    the held-still case runs on too."""
+    import numpy as np
+
+    from qtaim_gen.source.core import charge_engine as CE
+
+    monkeypatch.setattr(CE, "MBIS_ANDERSON_MAXCYC", 5)
+    monkeypatch.setattr(CE, "MBIS_MAXCYC", 9)
+    monkeypatch.setattr(CE, "MBIS_MERGE_FIRST", 3)
+    monkeypatch.setattr(CE, "MBIS_MERGE_EVERY", 2)
+    mshell, pop, sig = np.array([2]), np.array([[1.0, 1.0]]), np.array([[0.1, 0.5]])
+
+    def fit(step):
+        rec = {}
+        (q, _, p, _, n), conv, fell = CE._mbis_fit_converged(step, mshell, pop, sig, np.array([2.0]),
+                                                             objective=lambda mm, pp, ss: 0.0, record=rec, stall=True)
+        assert q[0] == 2.0 - p.sum()
+        return conv, fell, n, rec["rule"]
+
+    # population moves between the shells at a constant rate, charge fixed
+    assert fit(lambda m, p, s: (p + np.array([[1e-7, -1e-7]]), s)) == (True, True, 5 + 3 + 2 + 2, "stalled")
+    rec = {}
+    CE._mbis_fit_converged(lambda m, p, s: (p + np.array([[1e-7, -1e-7]]), s), mshell, pop, sig, np.array([2.0]),
+                           objective=lambda mm, pp, ss: 0.0, record=rec)
+    assert rec["rule"] is None
+    # steady charge drift of 2e-6 e per chunk
+    assert fit(lambda m, p, s: (p + np.array([[1e-6, 0.0]]), s)) == (False, True, 5 + 9, None)
+    # linear convergence at 0.9 per step: 0.2 e away runs on, 1e-5 e away stops
+    for gap, expect in ((0.2, (False, True, 5 + 9, None)), (1e-5, (True, True, 5 + 3 + 2 + 2, "stalled"))):
+        target = np.array([[1.5 + gap, 0.5]])
+        assert fit(lambda m, p, s: (target + 0.9 * (p - target), s)) == expect
+
+
+def test_mbis_check_fit_dropped_after_mbis_drop_at(monkeypatch):
+    """drop is asked once, after MBIS_DROP_AT evaluations of the accelerated fit: True stops
+    the fit there, unconverged, without fallback, rule "dropped"; False lets it run on."""
+    import numpy as np
+
+    from qtaim_gen.source.core import charge_engine as CE
+
+    monkeypatch.setattr(CE, "MBIS_ANDERSON_MAXCYC", 50)
+    monkeypatch.setattr(CE, "MBIS_DROP_AT", 20)
+    monkeypatch.setattr(CE, "MBIS_MAXCYC", 30)
+    mshell, pop, sig = np.array([2]), np.array([[1.0, 1.0]]), np.array([[0.1, 0.5]])
+    asked = []
+
+    def step(m, p, s):  # constant drift between the shells: never meets a rule
+        return p + np.array([[1e-3, -1e-3]]), s
+
+    def drop(m, p, s):
+        asked.append(1)
+        return True
+
+    rec = {}
+    (q, _, p, _, n), conv, fell = CE._mbis_fit_converged(step, mshell, pop, sig, np.array([2.0]), fallback=True,
+                                                         objective=lambda mm, pp, ss: 0.0, record=rec, drop=drop)
+    assert (n, conv, fell, rec["rule"], len(asked)) == (20, False, False, "dropped", 1)
+    assert q[0] == 2.0 - p.sum()
+
+    rec = {}
+    (_, _, _, _, n), conv, fell = CE._mbis_fit_converged(step, mshell, pop, sig, np.array([2.0]), fallback=False,
+                                                         record=rec, drop=lambda m, p, s: False)
+    assert (n, conv, fell, rec["rule"]) == (50, False, False, None)
+
+
 def test_mbis_select_drops_failed_check_guesses(monkeypatch):
     """A check guess that stalls or ends degenerate cannot be selected, even
     with a better objective, and does not count as another solution."""
@@ -867,6 +937,38 @@ def test_mbis_chord_meets_the_distance_rule_closer_than_the_step_rule():
     assert np.abs(new[2] - ref[2]).max() < 1e-8
     assert np.abs(new[2] - ref[2]).max() <= np.abs(old[2] - ref[2]).max()
     assert new[4] < old[4]
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_mbis_borrowed_jacobian_stop_needs_a_fresh_confirmation():
+    """A borrowed solver (here J = 0: its distance estimate is one plain step, blind to the
+    slow modes) cannot end the fit by itself: its stop stands only when a chord with a
+    Jacobian built at that point agrees, and that Jacobian is the one recorded. When no
+    Jacobian can be built there, the fit runs on to the step rule."""
+    import numpy as np
+
+    from qtaim_gen.source.core import charge_engine as CE
+
+    class Identity:
+        def solve(self, r):
+            return r
+
+    grel, coords, td, atnums, qbase = _mbis_grid_density(os.path.join(FIXTURES, "XeCl4_step2_0_1", "orca.wfx"))
+    pairs = CE.mbis_pairs(grel, coords, td, atnums)
+    step = lambda mm, pp, ss: CE._mbis_step(td, pairs, mm, pp, ss)  # noqa: E731
+    jac = lambda mm, pp, ss: CE._mbis_jacobian(td, pairs, coords, mm, pp, ss)  # noqa: E731
+    m0, p0, s0 = CE.mbis_guesses(atnums)[0][1]
+    ref = CE._mbis_converged(step, m0, p0, s0, qbase, tol=1e-12, maxcyc=20000)
+    borrowed = (CE._mbis_live(m0, p0), Identity())
+
+    rec = {}
+    new = CE._mbis_converged(step, m0, p0, s0, qbase, jac=jac, start=borrowed, record=rec)
+    assert rec["rule"] == "distance" and rec["solver"] is not None and rec["solver"] is not borrowed
+    assert np.abs(new[2] - ref[2]).max() < 1e-8
+
+    rec = {}
+    CE._mbis_converged(step, m0, p0, s0, qbase, jac=lambda mm, pp, ss: None, start=borrowed, record=rec)
+    assert rec["rule"] == "step" and rec["solver"] is None
 
 
 @pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")

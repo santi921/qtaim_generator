@@ -652,11 +652,14 @@ MBIS_CHORD_SLOW = 0.5  # from its third step, the chord gives up when its distan
 MBIS_MAXCYC = 20000
 MBIS_ANDERSON = 6  # Anderson history length
 MBIS_ANDERSON_MAXCYC = 1000  # map evaluations before an accelerated fit is redone by plain iteration (see mbis_select)
+MBIS_DROP_AT = 200  # map evaluations after which a check fit below the best converged objective is dropped (mbis_select)
 MBIS_ANDERSON_TRUST = 2.0  # largest factor an extrapolated parameter may differ from the plain step
 MBIS_MERGE_TOL = 1e-3  # shells of one atom whose widths agree this closely (relative) have merged
 MBIS_MERGE_DETECT = 1e-2  # plain fallback: shells this close in width (relative) are merged and refit
 MBIS_MERGE_FIRST = 1000  # plain cycles before the first merge check
 MBIS_MERGE_EVERY = 500  # plain cycles between later merge checks
+MBIS_STALL_LEFT = 1e-4  # e: plain fallback stops (rule "stalled") when the charges' extrapolated remaining move is below this
+MBIS_STALL_CHARGE = 1e-6  # e: ...or, when the chunk-to-chunk rate is not below 1, when no charge moved more than this
 MBIS_EMPTY_POP = 1e-6  # e: a shell below this has emptied
 MBIS_CHECK_SIGMAS = (0.6, 1.5)  # width scales of the extra guesses mbis_select fits from
 MBIS_UNIQUE_TOL = 0.005  # e: larger guess spreads mark the MBIS record as not unique
@@ -896,7 +899,7 @@ def mbis_fit(grel, coords, tmpden, atnums, qbase, crit=1e-4, maxcyc=500, mode=No
         objective = lambda mm, pp, ss: mbis_objective(grel, coords, tmpden, atnums, mm, pp, ss)  # noqa: E731
         jac = lambda mm, pp, ss: _mbis_jacobian(tmpden, pairs, coords, mm, pp, ss)  # noqa: E731
         res, converged, _ = _mbis_fit_converged(step, mshell, pop, sig, qbase, objective=objective, jac=jac,
-                                                start=solver, record=record)
+                                                start=solver, record=record, stall=True)
         return (res, converged) if status else res
     last = np.zeros(len(atnums))
     for icyc in range(1, maxcyc + 1):
@@ -1127,7 +1130,7 @@ def _mbis_logdist(mshell, pop, sig, pref, sref):
 
 
 def _mbis_fit_converged(step, mshell, pop, sig, qbase, fallback=True, objective=None, fallback_above=None,
-                        jac=None, near=None, start=None, record=None):
+                        jac=None, near=None, start=None, record=None, stall=False, drop=None):
     """Accelerated fit; with fallback, redone by plain iteration from the guess
     when acceleration stalls (MBIS_ANDERSON_MAXCYC evaluations) or settles on a
     merged/emptied-shell fixed point plain iteration leaves. Without fallback,
@@ -1150,10 +1153,25 @@ def _mbis_fit_converged(step, mshell, pop, sig, qbase, fallback=True, objective=
 
     jac, near, start: the chord endgame of _mbis_converged (near and start only for
     the accelerated fit from the guess). record (a dict) receives the stopping rule
-    the returned fit met ("distance", "step", or None) and the chord solver it used."""
+    the returned fit met ("distance", "step", "stalled" or None) and the chord solver it used.
+
+    stall (the fuzzy refit only; with objective): the chunked fallback also stops, rule
+    "stalled", counted as converged, when the charges are left less than MBIS_STALL_LEFT to
+    move (MOBH23_Ir4: 21000 -> 3000 evaluations, MBIS fuzzy outputs within 2.7e-5 e of the
+    capped fit). Not for the charge-grid fits: the fuzzy refit continues from their state,
+    and on MOBH10_Ag1Ta5 stopping them moved the MBIS charges 3.6e-5 e and left the work to
+    the costlier main grid (2004 refit evaluations against 3).
+
+    drop (callable (mshell, pop, sig) -> bool, mbis_select's check fits without fallback): asked
+    once after MBIS_DROP_AT evaluations of the accelerated fit; when True the fit stops there,
+    unconverged, without fallback, record rule "dropped"."""
     rec = {}
     res = _mbis_converged(step, mshell, pop, sig, qbase, maxcyc=MBIS_ANDERSON_MAXCYC, jac=jac, near=near,
-                          start=start, record=rec)
+                          start=start, record=rec, drop=drop)
+    if rec["rule"] == "dropped":
+        if record is not None:
+            record.update(rule="dropped", solver=None)
+        return res, False, False
     converged = rec["rule"] is not None
 
     def done_with(r, conv, fell, rr):
@@ -1171,11 +1189,12 @@ def _mbis_fit_converged(step, mshell, pop, sig, qbase, fallback=True, objective=
         # stalled state it reaches a fixed point better than fallback_above; from the guess, it
         # slid back to the default's fixed point on 9 local nitrates
         p, s = res[2], res[3]
-    evals, done = res[4], 0
+    evals, done, last = res[4], 0, None  # last: (per-step change, largest charge move) of the previous chunk
     while done < MBIS_MAXCYC:
         chunk = MBIS_MAXCYC - done
         if objective is not None:
             chunk = min(chunk, MBIS_MERGE_FIRST if done == 0 else MBIS_MERGE_EVERY)
+        q0 = qbase - p.sum(axis=1)
         prec = {}
         plain = _mbis_converged(step, mshell, p, s, qbase, maxcyc=chunk, history=0, jac=jac, record=prec)
         evals, done, p, s = evals + plain[4], done + plain[4], plain[2], plain[3]
@@ -1184,19 +1203,29 @@ def _mbis_fit_converged(step, mshell, pop, sig, qbase, fallback=True, objective=
         if objective is None:
             break
         m2, p2, s2 = mbis_merge_shells(mshell, p, s)
-        if (m2 == mshell).all():
-            continue
-        frec = {}
-        fit = _mbis_converged(step, m2, p2, s2, qbase, maxcyc=MBIS_ANDERSON_MAXCYC, jac=jac, record=frec)
-        evals += fit[4]
-        if (frec["rule"] is not None and not mbis_degenerate(fit[1], fit[2], fit[3])
-                and objective(fit[1], fit[2], fit[3]) >= objective(mshell, p, s)):
-            return done_with(fit[:4] + (evals,), True, True, frec)
+        if (m2 != mshell).any():
+            frec = {}
+            fit = _mbis_converged(step, m2, p2, s2, qbase, maxcyc=MBIS_ANDERSON_MAXCYC, jac=jac, record=frec)
+            evals += fit[4]
+            if (frec["rule"] is not None and not mbis_degenerate(fit[1], fit[2], fit[3])
+                    and objective(fit[1], fit[2], fit[3]) >= objective(mshell, p, s)):
+                return done_with(fit[:4] + (evals,), True, True, frec)
+        # stalled: linear convergence at rate r per chunk leaves the charges dq r / (1 - r) to move; r is the
+        # slower of the charge-move and per-step-change rates over two equal chunks (the first, longer one
+        # still carries the transient from the guess)
+        dq = np.abs(plain[0] - q0).max()
+        if stall and last is not None:
+            r = max(prec["change"] / last[0] if last[0] > 0 else np.inf, dq / last[1] if last[1] > 0 else np.inf)
+            left = dq * r / (1 - r) if r < 1 else (0.0 if dq < MBIS_STALL_CHARGE else np.inf)
+            if left < MBIS_STALL_LEFT:
+                prec["rule"] = "stalled"
+                return done_with(plain[:4] + (evals,), True, True, prec)
+        last = (prec["change"], dq) if done > MBIS_MERGE_FIRST else None
     return done_with(plain[:4] + (evals,), False, True, prec)
 
 
 def _mbis_converged(step, mshell, pop, sig, qbase, tol=None, maxcyc=None, history=None, jac=None, near=None,
-                    start=None, record=None):
+                    start=None, record=None, drop=None):
     """Fixed point of the MBIS map by Anderson acceleration (type II, on the log
     populations and log widths of the active shells). An extrapolated point that
     moves any parameter by more than a factor MBIS_ANDERSON_TRUST from the plain
@@ -1212,17 +1241,21 @@ def _mbis_converged(step, mshell, pop, sig, qbase, tol=None, maxcyc=None, histor
     the per-step change falls below MBIS_CHORD_SWITCH, or the iterate comes within
     MBIS_CHORD_NEAR of near's state (near = (pop, sig, solver): a check fit borrowing
     the default fit's Jacobian), the fit switches to _mbis_chord, converged when its
-    distance estimate is below tol ("distance" rule). A chord that gives up hands its
+    distance estimate is below tol ("distance" rule); with a borrowed Jacobian (near's,
+    start) the stop stands only when a chord with a Jacobian built at that point also
+    meets it, and that Jacobian is the one recorded. A chord that gives up hands its
     state back to the accelerated iteration; after two failed chords (a Jacobian that
     cannot be built counts as one) the step rule applies. start: a solver to try the
     chord with from the first iterate (the fuzzy refit, starting from the charge fit
     with its Jacobian). record (a dict) receives the rule met ("distance", "step", or
-    None), the solver of a converged chord and the chord tries used ("tries")."""
+    None), the solver of a converged chord and the chord tries used ("tries"). drop: asked
+    once, on the iterate after MBIS_DROP_AT evaluations; when True the fit returns there
+    with rule "dropped" (see _mbis_fit_converged)."""
     tol = MBIS_TOL if tol is None else tol
     maxcyc = MBIS_MAXCYC if maxcyc is None else maxcyc
     history = MBIS_ANDERSON if history is None else history
     rec = record if record is not None else {}
-    rec.update(rule=None, solver=None, tries=0)
+    rec.update(rule=None, solver=None, tries=0, change=None)
     act = np.zeros(pop.shape, dtype=bool)
     for a, m in enumerate(mshell):
         act[a, :m] = True
@@ -1233,19 +1266,38 @@ def _mbis_converged(step, mshell, pop, sig, qbase, tol=None, maxcyc=None, histor
     pn, sn = p, s
     icyc = 0
     tries = 0
+
+    def confirmed(p, s, budget):
+        # a borrowed Jacobian (start, near) can miss a slow mode of this fit and underestimate the
+        # distance: its stop stands only when a chord with a Jacobian built here agrees
+        fresh = jac(mshell, p, s)
+        if fresh is None:
+            return (p, s, 0), False, None
+        (p, s, k), ok = _mbis_chord(step, mshell, p, s, fresh, tol, budget)
+        return (p, s, k), ok, fresh
+
     if jac is not None and start is not None:
         (p, s, k), ok = _mbis_chord(step, mshell, p, s, start, tol, maxcyc)
         icyc += k
         if ok:
-            rec.update(rule="distance", solver=start)
-            return qbase - p.sum(axis=1), mshell, p, s, icyc
+            (p, s, k), ok, fresh = confirmed(p, s, maxcyc - icyc)
+            icyc += k
+            if ok:
+                rec.update(rule="distance", solver=fresh)
+                return qbase - p.sum(axis=1), mshell, p, s, icyc
         pn, sn = p, s
     while icyc < maxcyc:
+        if drop is not None and icyc >= MBIS_DROP_AT:
+            if drop(mshell, p, s):
+                rec["rule"] = "dropped"
+                return qbase - p.sum(axis=1), mshell, p, s, icyc
+            drop = None
         icyc += 1
         pn, sn = step(mshell, p, s)
         dpop = np.abs(pn - p)[act].max()
         with np.errstate(divide="ignore", invalid="ignore"):
             dsig = np.where(sn[act] > 0, np.abs(sn[act] - s[act]) / sn[act], 0.0).max()
+        rec["change"] = max(dpop, dsig)
         if jac is not None and tries < 2 and icyc < maxcyc:
             solver, switch = None, False
             if (near is not None and near[2] is not None and tries == 0
@@ -1260,6 +1312,9 @@ def _mbis_converged(step, mshell, pop, sig, qbase, tol=None, maxcyc=None, histor
             if solver is not None:
                 (p, s, k), ok = _mbis_chord(step, mshell, pn, sn, solver, tol, maxcyc - icyc)
                 icyc += k
+                if ok and near is not None and solver is near[2]:
+                    (p, s, k), ok, solver = confirmed(p, s, maxcyc - icyc)
+                    icyc += k
                 if ok:
                     rec.update(rule="distance", solver=solver)
                     return qbase - p.sum(axis=1), mshell, p, s, icyc
@@ -1416,7 +1471,9 @@ def mbis_select(grel, coords, tmpden, atnums, qbase, record=None):
     flipped the stored charges by up to 0.3 e between runs). spread and
     solutions count only converged, non-degenerate fits; merged lists, per
     guess, the atoms whose shells merged (mbis_merged_record); rule, per guess, the
-    stopping rule its fit met (_mbis_converged: "distance", "step" or None).
+    stopping rule its fit met (_mbis_converged: "distance", "step" or None, or "dropped":
+    a check fit without fallback whose objective after MBIS_DROP_AT evaluations was still
+    below every converged, non-degenerate fit so far, stopped there and left out).
 
     Every fit ends with the chord iteration; a check fit that comes within
     MBIS_CHORD_NEAR of a converged, non-degenerate default fit's fixed point uses
@@ -1432,12 +1489,22 @@ def mbis_select(grel, coords, tmpden, atnums, qbase, record=None):
         good_so_far = [f[6] for f in fits if f[8] and not f[7]]
         above = max(good_so_far) + MBIS_TIE_REL * abs(max(good_so_far)) if good_so_far else None
         near = None
-        if i and fits[0][8] and not fits[0][7] and recs[0].get("solver") is not None:
+        # the default fit's state and Jacobian only fit a check guess with the same shell layout
+        # (the default's fallback can merge shells)
+        if (i and fits[0][8] and not fits[0][7] and recs[0].get("solver") is not None
+                and np.array_equal(fits[0][2], m0)):
             near = (fits[0][3], fits[0][4], recs[0]["solver"])
+        # a check fit without fallback still below the best converged objective after MBIS_DROP_AT
+        # evaluations is dropped (113 local jobs: 41 dropped, no selection change, 17% fewer evaluations);
+        # with fallback its objective rises through the plain cycles (MOR40_Ti3Cu2 x1.5: 1.3e-9 below
+        # at 200, selected 2.9e-3 above), so it runs on
+        drop = None
+        if i and not fallback and above is not None:
+            drop = lambda mm, pp, ss, a=above: objective(mm, pp, ss) < a  # noqa: E731
         rec = {}
         (q, m, p, s, n), conv, fell_back = _mbis_fit_converged(step, m0, p0, s0, qbase, fallback=fallback,
                                                                objective=objective, fallback_above=above,
-                                                               jac=jac, near=near, record=rec)
+                                                               jac=jac, near=near, record=rec, drop=drop)
         recs.append(rec)
         merged = mbis_merged_record(atnums, m0, m)
         fits.append((name, q, m, p, s, n, objective(m, p, s), mbis_degenerate(m, p, s), conv, fell_back, merged))
@@ -2102,14 +2169,18 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
         "mbis_converged": mbis_converged if mbis_ok else None,
         "mbis_mode": mbis_mode if mbis_ok else None,
         # the stopping rule the stored fits met: "distance" (chord estimate of the distance to the
-        # fixed point below MBIS_TOL), "step" (per-step change, after two failed chords) or None
+        # fixed point below MBIS_TOL), "step" (per-step change, after two failed chords), "stalled"
+        # (fuzzy refit: extrapolated charge move below MBIS_STALL_LEFT, counted as converged) or None
         "mbis_stop_rule": ({"charge": selection["charge"]["rule"][selection["charge"]["selected"]],
                             "fuzzy": fuzzy_rec.get("rule")} if mbis_ok and selection else None),
         # converged mode: which guess's fixed point the charge-grid fit kept and why (mbis_select;
         # the fuzzy refit starts from that fit); not unique when another guess reached a fixed
         # point more than MBIS_UNIQUE_TOL away, None (unknown) when a guess did not converge
+        # (a dropped check fit does not count: it ran 200 evaluations, below a converged fit)
         "mbis_selection": selection.get("charge") if mbis_ok else None,
-        "mbis_unique": (selection["charge"]["solutions"] == 1 if all(selection["charge"]["converged"].values())
+        "mbis_unique": (selection["charge"]["solutions"] == 1
+                        if all(c or selection["charge"]["rule"][g] == "dropped"
+                               for g, c in selection["charge"]["converged"].items())
                         else None) if mbis_ok and selection else None,
         # a merged or emptied shell in the stored fit (see mbis_degenerate)
         "mbis_degenerate": degenerate if mbis_ok else None,
