@@ -319,6 +319,28 @@ Answers (2026-12-29): [Q1] the CPU reference is run fresh in S3, same commit, da
 [Q2] a device call that runs out of device memory falls back to the numba route; [Q3] S2
 before S3.
 
+## Device memory per worker: plan (G4 follow-up, proposed 2026-12-29, not approved)
+
+Why: in S2 (Results) 16 workers fill the A100's 40 GB, 13-16 of 110 jobs run out of device
+memory, and those jobs take 41-42% of all job seconds. A worker holds torch's pool at its
+high-water mark until the end of the folder (1.4 GB at 25 atoms, 3.7 GB at 103 atoms) while
+0.02-1.0 GB of it is live, and one out-of-memory puts that function on the numba route for
+the rest of the folder.
+
+| item | what |
+|---|---|
+| M1 | Give the pool back at the end of each device step, not only at the end of the folder: after the derivative passes (QTAIM engine and charge engine), after the Becke and orbital passes, and after the MBIS step, where the cached MBIS layout is dropped as well. Between steps a worker then holds its CUDA context (0.24 GB measured on the A5000) and nothing else |
+| M2 | Out of memory: release the worker's own pool and try the call once more before the numba route; the fallback then holds for that call (per atom grid for the passes), and only for the MBIS fit's functions until the end of the MBIS step. Counted in provenance as now |
+| M3 | `throughput_nersc_gpu.slurm`: the sampler also logs device memory per process, so the next run shows what a worker holds |
+
+Check: the numba route byte-identical to trunk; the GPU test files on the simulator and on the
+A5000; the two memory profiles of S2 again (held memory between steps down to the context).
+Then S2 once more (one quarter-node job, MPS on, the same 110 jobs): no fallbacks expected,
+and the run's job seconds against the 39,241 s estimate. S3 after that.
+
+Not in this plan: the fused primitive build (F2), which halves the derivative pass's peak
+(0.34 / 0.69 GB against 0.72 / 1.23 GB) and stays a G4 outcome.
+
 ## Results
 
 G2, first A100 run (2026-12-28, NERSC job 64092134, gen0039_g shared QOS, one A100-SXM4-40GB,
@@ -439,6 +461,65 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   fused CUDA kernel (one pass: exp, share and the partial sums per pair) is the way to an E_m of
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
+
+G4, S2: 16 workers on one A100 (2026-12-29, NERSC jobs 64157656 with MPS and 64157659
+without, shared QOS, both on nid001168 at the same time, each with its own A100-SXM4-40GB and
+16 cores; code at 255a62e; the first 110 jobs of the openac list, full_set 1; records
+`64157656.s2_mps.*`, `64157659.s2_nomps.*`, `devmem_np25.txt`, `devmem_np103.txt` in
+`data/engine_test_2026-12/gpu_pilot/`):
+
+- Both runs completed 110 of 110 folders.
+
+  | | MPS | no MPS |
+  |---|---|---|
+  | run wall | 4,079 s | 4,273 s |
+  | jobs per hour, whole run / steady state | 97.1 / 127.6 | 92.7 / 132.6 |
+  | seconds per job, mean / median / p90 | 454.7 / 350.0 / 725.5 | 450.9 / 323.2 / 718.8 |
+  | GPU utilisation, steady state | 35.8% | 43.5% |
+  | device memory in use, minutes 8-50: mean (per worker) / peak | 35.3 GB (2.20 GB) / 39.5 GB | 35.7 GB (2.23 GB) / 39.5 GB |
+  | samples at 38 GB or more, minutes 8-50 | 28% | 33% |
+  | jobs with an out-of-memory fallback | 16 | 13 |
+  | mean s per job: charge / QTAIM / surface engine / convert | 290.1 / 80.9 / 37.2 / 15.7 | 287.4 / 80.5 / 36.7 / 15.5 |
+  | charge engine, mean s per job: derivatives / chelpg / becke / mbis (charge + fuzzy) / fuzzy_bond | 145.9 / 65.6 / 18.4 / 23.8 / 15.0 | 144.8 / 65.8 / 18.1 / 22.3 / 15.3 |
+
+- The sharing works with and without MPS, and MPS makes no measurable difference at this
+  load: the two runs agree within 5% on jobs per hour, and the 84 jobs without a fallback in
+  either run take 301.3 s (MPS) and 300.6 s (no MPS) on average. The A100 is busy 36-44% of
+  the time.
+- Device memory is what binds. The card is at 38 GB or more for about a third of the run and 13-16 jobs
+  lose a device function to the numba route (`density_derivatives` in every one of them; also
+  `mbis_map` 1 and 3 jobs, `orbital_products` 1 and 1, `orbital_values` 1 and 1,
+  `mbis_jac_blocks` 0 and 1). Those jobs take 1,314 s (MPS) and 1,556 s (no MPS) on average
+  against 308 s and 303 s for the others (charge-engine derivatives 863 and 1,036 s against 24
+  and 25 s; QTAIM engine 178 and 212 s against 64 and 63 s) and hold 42.0% and 40.8% of all
+  job seconds. Which jobs fall back is a matter of timing, not of the job: 13 fell back only
+  in the MPS run (1,146 s there, 317 s in the other run), 10 only in the other (1,318 s
+  against 368 s), 3 in both.
+- [I] Without the fallbacks the same 110 jobs cost at most 39,241 s instead of 50,016 s (MPS
+  run, each fallback job at its time in the other run where that one was clean; 3 jobs fell
+  back in both), 1.27x the jobs per hour: about 160 per quarter node and hour over the job
+  seconds (16 x 3600 / mean), against 127 measured.
+- Values: the two trees agree within roundoff on every result (`compare_trees.py`, 110 jobs:
+  charges within 1.6e-13 e, MBIS charges 7.1e-14 e, fuzzy integrals 1.1e-12, QTAIM values
+  1.0e-11 absolute, bond orders 1.4e-15), fallback jobs included; 0 MBIS selection
+  differences; the MBIS cycle count differs in 2 jobs (by 14 at most). The GPU tree against
+  a numba-route tree at the same commit waits for the CPU reference (64168426, running).
+- Where a worker's device memory goes (workstation A5000, one process, `charge_engine.run`
+  at full_set 1, scratch `devmem_profile.py`): the process holds 0.24 GB before the first
+  call (the context). 25 atoms: 1.44 GB at the end; torch's pool stays at 1.0-1.16 GB for the
+  whole run with 0.02-0.17 GB of it in use between device calls (0.71 GB at most inside one,
+  `density_derivatives`). 103 atoms: 3.73 GB at the end; the pool is 1.3 GB until the MBIS
+  step and 3.4 GB from there to the end of the job, through chelpg and fuzzy_bond (44 of
+  135 s, host only); in use 0.17-0.26 GB before the MBIS step, 2.18 GB at most (building the
+  MBIS layout), 0.88-1.02 GB after the fit (the cached layout, no longer needed).
+- Host memory: largest worker 2.84 and 3.29 GB RSS. The sampler counts every process of the
+  user on the node, so the node sums (52.0 and 52.8 GB) are the two jobs together, 32 workers.
+- `summarize_throughput.py` looked for timings.json and the fallback record in the job folder;
+  with `--move_results` they are in `generator/`, and the fallback record is in
+  provenance.json (`engines.<engine>.device.out_of_memory`). Fixed; the table above is from
+  the fixed script.
+- S3's GPU node run is not submitted: as the code stands it would measure the memory limit.
+  Proposed first: the plan "Device memory per worker" above.
 
 G4, N1-N5 and S1 (2026-12-29; local, and NERSC probe jobs 64157538 and 64157539; records
 `nersc_aff_cpu_64157538.txt`, `nersc_aff_gpu_64157539.txt`, scratch `affinity_probe.py` in
