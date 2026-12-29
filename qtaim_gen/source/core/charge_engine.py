@@ -1097,8 +1097,14 @@ def _mbis_jacobian_matrix(tmpden, pairs, coords, mshell, pop, sig):
     jj, kk = np.nonzero(ok)
     pair_id = np.full((nat, nat), -1, dtype=np.int64)
     pair_id[jj, kk] = np.arange(len(jj))
-    blocks, dg = _mbis_jac_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, pair_id, len(jj),
-                                  maxpairs * MBIS_MAXSHELL)
+    device = gpu_device(len(pj))
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_mbis
+
+        blocks, dg = gpu_mbis.mbis_jac_blocks(tmpden, pairs, mshell, amp, sig, dmax, jj, kk, device)
+    else:
+        blocks, dg = _mbis_jac_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, pair_id, len(jj),
+                                      maxpairs * MBIS_MAXSHELL)
     live = _mbis_live(mshell, pop)
     n = int(live.sum())
     d0, d1, d2, d3 = (dg[q][live] for q in range(4))

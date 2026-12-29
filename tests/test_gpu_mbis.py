@@ -39,6 +39,22 @@ def _problem(name, grid_size=None):
     return td, ce.mbis_pairs(grid, coords, td, atnums), ce.mbis_guesses(atnums)[0][1], (grid, coords, atnums)
 
 
+def _jac_reference(td, pairs, coords, mshell, pop, sig):
+    """_mbis_jac_blocks as _mbis_jacobian_matrix calls it: blocks, dg, the atom pairs and the
+    shell table."""
+    from qtaim_gen.source.core import charge_engine as ce
+
+    amp, dmax, dmax_atom = ce._mbis_amp_dmax(mshell, pop, sig)
+    dist = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=2)
+    ok = (dmax_atom[:, None] >= 0) & (dmax_atom[None, :] >= 0) & (dist <= (dmax_atom[:, None] + dmax_atom[None, :]) * (1 + 1e-9))
+    jj, kk = np.nonzero(ok)
+    pair_id = np.full(ok.shape, -1, dtype=np.int64)
+    pair_id[jj, kk] = np.arange(len(jj))
+    blocks, dg = ce._mbis_jac_blocks(td, pairs[0], pairs[1], pairs[2], mshell, amp, sig, dmax, dmax_atom, pair_id,
+                                     len(jj), pairs[3] * ce.MBIS_MAXSHELL)
+    return blocks, dg, jj, kk, amp, dmax
+
+
 def _close(new, ref):
     assert np.abs(new - ref).max() <= 1e-11 * np.abs(ref).max()
 
@@ -47,6 +63,7 @@ SIMULATED = """
 import sys
 import numpy as np
 import numba
+import torch
 assert numba.config.ENABLE_CUDASIM
 sys.path.insert(0, sys.argv[1])
 import test_gpu_mbis as t
@@ -84,6 +101,13 @@ for pp, ss in ((pop, sig), (p, s)):
     gm._objective(grid, coords, td.reshape(-1), amp, ss, dmax, np.where(dmax_atom < 0, -1.0, dmax_atom**2),
                   start, end, term, part)
     assert abs(part[:, 0].sum() - ref) <= 1e-12 * abs(ref)
+ref_b, ref_d, jj, kk, amp, dmax = t._jac_reference(td, pairs, coords, mshell, p, s)
+tens = [torch.tensor(x) for x in (pairs[0], pairs[1], pairs[2], td.reshape(-1))]
+for elements in (4 * int(mshell.sum()) * 300, None):  # several blocks of rows, then one
+    sums = gm._jacobian_sums(*tens, mshell, amp, s, dmax, elements)
+    new_b, new_d = gm._jacobian_blocks(*sums, mshell, jj, kk)
+    t._close(new_b, ref_b)
+    t._close(new_d, ref_d)
 print("simulated pairs", len(pairs[1]))
 """
 
@@ -92,7 +116,8 @@ def test_kernels_match_the_numba_route_under_the_simulator():
     """The kernels on host arrays (numba-cuda's simulator, set before numba is imported, so in
     a subprocess), along a plain iteration on a small grid: populations and width integrals
     within 1e-11 of the largest, repeated bit for bit, at two piece lengths; the objective
-    within 1e-12 at the first guess and after the iteration."""
+    within 1e-12 at the first guess and after the iteration; the Jacobian's sums within
+    1e-11 of the largest, in several blocks of rows and in one."""
     tests = os.path.dirname(os.path.abspath(__file__))
     env = {k: v for k, v in os.environ.items() if k != "QTAIM_GEN_DEVICE"}
     env.update(NUMBA_ENABLE_CUDASIM="1", CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.path.dirname(tests))
@@ -144,7 +169,8 @@ def test_the_map_stays_on_the_numba_route_off_cuda(monkeypatch):
 def test_map_matches_the_numba_route_on_the_device(name, monkeypatch):
     """On the MBIS charge grid, along a plain iteration: within 1e-11 of the largest, repeated
     bit for bit; through the switch; the objective within 1e-12, repeated and through the
-    switch; another density on the same pair list; the layout goes with the pair list."""
+    switch; the Jacobian's sums within 1e-11, repeated, and the Jacobian through the switch;
+    another density on the same pair list; the layout goes with the pair list."""
     from qtaim_gen.source.core import charge_engine as ce
     from qtaim_gen.source.core import gpu_mbis as gm
 
@@ -179,6 +205,18 @@ def test_map_matches_the_numba_route_on_the_device(name, monkeypatch):
     monkeypatch.setenv("QTAIM_GEN_DEVICE", DEVICE)
     assert ce.mbis_objective(grid, coords, td, atnums, mshell, pop, sig) == new
     monkeypatch.delenv("QTAIM_GEN_DEVICE")
+    ref_b, ref_d, jj, kk, _, _ = _jac_reference(td, pairs, coords, mshell, pop, sig)
+    new_b, new_d = gm.mbis_jac_blocks(td, pairs, mshell, amp, sig, dmax, jj, kk, DEVICE)
+    again = gm.mbis_jac_blocks(td, pairs, mshell, amp, sig, dmax, jj, kk, DEVICE)
+    assert np.array_equal(again[0], new_b) and np.array_equal(again[1], new_d)
+    _close(new_b, ref_b)
+    _close(new_d, ref_d)
+    live, jac = ce._mbis_jacobian_matrix(td, pairs, coords, mshell, pop, sig)
+    monkeypatch.setenv("QTAIM_GEN_DEVICE", DEVICE)
+    via_live, via = ce._mbis_jacobian_matrix(td, pairs, coords, mshell, pop, sig)
+    monkeypatch.delenv("QTAIM_GEN_DEVICE")
+    assert np.array_equal(via_live, live)
+    _close(via.toarray(), jac.toarray())
     half_p, _ = gm.mbis_map(other, pairs, amp, sig, dmax, DEVICE)
     assert np.abs(half_p - 0.5 * ref_p).max() <= 1e-11 * np.abs(ref_p).max()
     assert key in gm._LAYOUTS

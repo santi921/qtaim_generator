@@ -13,6 +13,9 @@ no large temporaries and no scatter-add:
 
   _logterm the objective (charge_engine.mbis_objective): one thread per grid point, w ln(rho0)
            over every atom; _sums then adds each block of points in order
+  _jac_rows the Jacobian's sums (charge_engine._mbis_jac_blocks): one thread per point of a
+           block fills a dense row over the model's shells; the sums over points are then
+           one matrix product per block, added in block order
 
 Every sum has a fixed order that depends only on the pair list, so an evaluation repeats bit
 for bit on one device. The order differs from the numba route's (per block of points), so the
@@ -39,6 +42,9 @@ from qtaim_gen.source.core.charge_engine import MBIS_DENCUT, MBIS_MAXSHELL
 # group, so both stay short); 64 / 64 was the fastest of 64-512 on an A100 for 10-211 atoms
 MBIS_PIECE = 64
 MBIS_GROUP = 64
+# Jacobian: rows x columns of one block of dense rows (4 columns per shell of the model)
+JAC_ELEMENTS = 1 << 23
+JAC_BLOCK_MIN = 256
 
 NS = MBIS_MAXSHELL
 DENCUT = MBIS_DENCUT
@@ -149,6 +155,59 @@ def _logterm(grel, atcoords, w, amp, sig, dmax, dmax_atom2, term):
     term[ip, 0] = wv * math.log(max(rho0, 1e-300))
 
 
+@cuda.jit
+def _jac_rows(base, pptr, pj, pd, w, amp, sig, dmax, dmax_atom, shell_ptr, rows, winv):
+    """Row r of a block, for flat point base + r: with f = w term / rho0 and h = d / sigma - 3
+    per shell term (charge_engine._mbis_jac_blocks), f d, f, f h and f d h in the four column
+    groups of rows (the shell's column is shell_ptr[atom] + shell), and winv[r] = 1 / w. The
+    block is zeroed before; a point without terms keeps a zero row and winv 0."""
+    r = cuda.grid(1)
+    if r >= rows.shape[0]:
+        return
+    ip = base + r
+    winv[r] = 0.0
+    if ip >= w.shape[0]:
+        return
+    rho0 = 0.0
+    for s in range(pptr[ip], pptr[ip + 1]):
+        j = pj[s]
+        d = pd[s]
+        if d > dmax_atom[j]:
+            continue
+        for k in range(NS):
+            if d > dmax[j, k]:
+                continue
+            t = amp[j, k] * math.exp(-d / sig[j, k])
+            if t < DENCUT:
+                continue
+            rho0 += t
+    if not rho0 > 0.0:
+        return
+    wv = w[ip]
+    wr = wv / rho0
+    winv[r] = 1.0 / wv
+    n = rows.shape[1] // 4
+    for s in range(pptr[ip], pptr[ip + 1]):
+        j = pj[s]
+        d = pd[s]
+        if d > dmax_atom[j]:
+            continue
+        for k in range(NS):
+            if d > dmax[j, k]:
+                continue
+            t = amp[j, k] * math.exp(-d / sig[j, k])
+            if t < DENCUT:
+                continue
+            f = wr * t
+            fd = f * d
+            h = d / sig[j, k] - 3.0
+            c = shell_ptr[j] + k
+            rows[r, c] = fd
+            rows[r, n + c] = f
+            rows[r, 2 * n + c] = f * h
+            rows[r, 3 * n + c] = fd * h
+
+
 def _cut(ptr, size):
     """Each range ptr[i]:ptr[i + 1] cut into runs of `size` (the last one shorter): the range
     of every run, its start and end, and the runs of each range as a pointer array."""
@@ -219,6 +278,54 @@ def _objective(grel, coords, w, amp, sig, dmax, dmax_atom2, start, end, term, pa
     _launch(_sums, part.shape[0], 128, start, end, term, part)
 
 
+def _view(t):
+    """What a kernel takes for a tensor: a device view; under the simulator a CPU tensor's own
+    memory."""
+    return t.numpy() if t.device.type == "cpu" else cuda.as_cuda_array(t, sync=False)
+
+
+def _jacobian_sums(pptr, pj, pd, w, mshell, amp, sig, dmax, elements=None):
+    """The Jacobian's sums over the grid as matrix products. pptr, pj, pd, w: tensors on the
+    device. Per block of points _jac_rows fills dense rows over the model's n shells, then
+    [f d, f]^T diag(1 / w) [f, f h] and the rows' column sums are added, in block order.
+    Returns the (2n, 2n) products, the 4n column sums and each atom's first column."""
+    device = w.device
+    shell_ptr = np.concatenate([[0], np.cumsum(mshell)]).astype(np.int64)
+    n = int(shell_ptr[-1])
+    npts = len(w)
+    block = int(max(JAC_BLOCK_MIN, min(npts, (elements or JAC_ELEMENTS) // (4 * n))))
+    rows = torch.zeros((block, 4 * n), dtype=torch.float64, device=device)
+    winv = torch.zeros(block, dtype=torch.float64, device=device)
+    prod = torch.zeros((2 * n, 2 * n), dtype=torch.float64, device=device)
+    colsum = torch.zeros(4 * n, dtype=torch.float64, device=device)
+    table = [torch.tensor(a, device=device) for a in (amp, sig, dmax, dmax.max(axis=1), shell_ptr[:-1].copy())]
+    args = [_view(t) for t in (pptr, pj, pd, w, *table, rows, winv)]
+    for base in range(0, npts, block):
+        rows.zero_()
+        _launch(_jac_rows, block, 128, base, *args)
+        prod += rows[:, :2 * n].T @ (rows[:, n:3 * n] * winv[:, None])
+        colsum += rows.sum(dim=0)
+    return prod.cpu().numpy(), colsum.cpu().numpy(), shell_ptr
+
+
+def _jacobian_blocks(prod, colsum, shell_ptr, mshell, jj, kk):
+    """charge_engine._mbis_jac_blocks's outputs from _jacobian_sums': the blocks of the atom
+    pairs (jj[b], kk[b]) and dg."""
+    n = int(shell_ptr[-1])
+    k = np.arange(NS)
+    own = k[None, :] < np.asarray(mshell)[:, None]
+    col = np.where(own, shell_ptr[:-1, None] + k[None, :], 0)
+    both = own[jj][:, :, None] & own[kk][:, None, :]
+    ru, cv = col[jj][:, :, None], col[kk][:, None, :]
+    blocks = np.zeros((len(jj), 4, NS, NS))
+    for q, (r0, c0) in enumerate(((n, 0), (n, n), (0, 0), (0, n))):
+        blocks[:, q] = np.where(both, prod[r0 + ru, c0 + cv], 0.0)
+    dg = np.zeros((4, len(mshell), NS))
+    for q, g in enumerate((1, 2, 0, 3)):
+        dg[q][own] = colsum[g * n:(g + 1) * n]
+    return blocks, dg
+
+
 def _check_device(device):
     index = torch.device(device).index
     if (torch.cuda.current_device() if index is None else index) != cuda.get_current_device().id:
@@ -251,10 +358,8 @@ _LAYOUTS = {}  # (id(pair atoms), device) -> _MbisLayout, dropped when the pair 
 _LOCK = threading.RLock()  # reentrant: a collection inside the lock may run a finalizer
 
 
-def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
-    """charge_engine._mbis_map_blocks summed over its blocks, on a CUDA device: the new shell
-    populations and the integral part of the new widths. amp, dmax: charge_engine._mbis_amp_dmax
-    (dmax -1 for the shells an atom does not have)."""
+def _layout_of(tmpden, pairs, device):
+    """The pair list's _MbisLayout on the device, holding tmpden's weights."""
     key = (id(pairs[1]), str(device))
     with _LOCK:
         lay = _LAYOUTS.get(key)
@@ -263,6 +368,14 @@ def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
             weakref.finalize(pairs[1], _LAYOUTS.pop, key, None)
         elif lay.tmpden() is not tmpden:
             lay.weights(tmpden)
+    return lay
+
+
+def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
+    """charge_engine._mbis_map_blocks summed over its blocks, on a CUDA device: the new shell
+    populations and the integral part of the new widths. amp, dmax: charge_engine._mbis_amp_dmax
+    (dmax -1 for the shells an atom does not have)."""
+    lay = _layout_of(tmpden, pairs, device)
     table = [torch.tensor(a, device=device) for a in (amp, sig, dmax, dmax.max(axis=1))]
     v = lay.views
     _evaluate(v, lay.w_view, *(cuda.as_cuda_array(t, sync=False) for t in table), v["share"], v["partial"],
@@ -295,3 +408,11 @@ def mbis_objective(grel, coords, tmpden, amp, sig, dmax, dmax_atom2, block, devi
                *(cuda.as_cuda_array(t, sync=False) for t in (start, end, term, part)))
     return float(part.cpu().numpy()[:, 0].sum())
 
+
+def mbis_jac_blocks(tmpden, pairs, mshell, amp, sig, dmax, jj, kk, device="cuda"):
+    """charge_engine._mbis_jac_blocks on a CUDA device, for the atom pairs (jj[b], kk[b]):
+    blocks (pairs, 4, MBIS_MAXSHELL, MBIS_MAXSHELL) and dg (4, atoms, MBIS_MAXSHELL)."""
+    lay = _layout_of(tmpden, pairs, device)
+    t = lay.tensors
+    prod, colsum, shell_ptr = _jacobian_sums(t["pptr"], t["pj"], t["pd"], lay.w, mshell, amp, sig, dmax)
+    return _jacobian_blocks(prod, colsum, shell_ptr, mshell, jj, kk)
