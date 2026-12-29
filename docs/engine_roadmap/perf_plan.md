@@ -614,6 +614,24 @@ every variant; scripts and outputs in data/engine_test_2026-12/qtaim3b):
 - Every BCP connects the same atoms; Poincare-Hopf sums, dropped counts and near pairs unchanged.
 - Capture: 8% less QTAIM time than 3b, below the bar, and untested on the BCP-RCP case: left out.
 - Time split on this set (3a): search 77%, bond paths 15%, properties 7%, reseed 0.6%.
+- NERSC openac 440, full_set 0, 128x1 (2026-12-28, m5168 job 64107948 p3b_l0 against the 3a
+  run p3a_l0 job 64092071; one run each; scripts/perf/compare_trees.py and the provenance timers):
+  - Values: every CP set identical; qtaim.json and qtaim_cp.json values within 1e-10 absolute
+    (last-digit rounding); every other output identical. Structural differences: only the new
+    `engines.qtaim_engine` provenance record and the version bump.
+  - QTAIM time, summed over jobs: 143.6 -> 104.2 s per job (1.38x); per-job ratio median 0.753,
+    p10 0.58, p90 0.99. By size (s per job, 3a -> 3b): under 30 atoms (48 jobs) 12.3 -> 11.7
+    (1.06x), 30-60 (103) 41.4 -> 33.9 (1.22x), 60-100 (113) 85.8 -> 65.9 (1.30x), 100 and up
+    (176) 276.4 -> 195.1 (1.42x).
+  - 3b stage split (first cluster timing of the stages): search 91.2% (93.6 s per job), bond paths
+    5.0%, properties 2.9%, reseed 0.9%. Further QTAIM gain has to come from the Newton search.
+  - Whole job: OMol-reweighted QTAIM share 20.4% -> 16.2%, 84.2 -> 61.8 s of an average job
+    (412 s at 3a, -5.4%). Mean core-s per job 680.9 -> 643.3, wall 3,609 -> 3,495 s,
+    steady-state throughput 656 -> 732 jobs per hour; part of that is noise (the untouched
+    charge engine and convert steps moved -3.6% and +8.4%).
+- Remaining for 3b: LRC tm_react 168 run and water shell 1875 (LRC down 2026-12-28).
+
+| Option | Prototype gain | What to measure before deciding |
 |---|---|---|
 | MBIS stall stop (first; agreed 2026-11-30). Done in 3a (ENGINE_VERSION 12), fuzzy refit only, extrapolated rule; see 3a results above. Original proposal: in the plain fallback, stop with rule "stalled" when over one chunk (500 cycles) the per-step change falls by less than about 1% and no charge moves more than a bound (about 1e-6 e) | MOBH23_Ir4 fuzzy refit 21000 -> about 1500 evaluations (23610 s); likely the cap-bound MOBH19_Re4 step37 and MOBH10_Ag1Ta5 fits too | thresholds; charge drift at the stop vs the 1e-12 reference on the 113-job set; NERSC openac 440 and LRC tm_react 168; own ENGINE_VERSION entry (MBIS_FAMILY). Keep the chord retries in later fallback chunks: MOR3_V2 converges by a later chunk's chord (4045 evaluations, 1.2e-10 e from the reference), and without them stops 2.3e-7 e short in 7449 |
 | MBIS: stop a stalled check fit at about evaluation 200 when its objective is below the best converged fit (to fold into the stall stop). Done in 3a (rule "dropped", check fits without fallback); see 3a results above | selection 2.4-3.7x on jobs with stalled checks | selection flips on the 112-job set and the NERSC openac 440 (actinides untested) |
