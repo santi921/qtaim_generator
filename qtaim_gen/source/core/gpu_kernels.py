@@ -6,7 +6,8 @@ the same Morton-sorted blocks, bounding-box screening, exp cutoff and reductions
 primitive values, the matrix products and the per-point reductions on a torch device. The
 values agree with the numba route at roundoff level (perf plan decision P1), not bitwise:
 exp, the product order inside a primitive, the matrix products and the block size differ in
-the last digits. On one device and torch build the output is reproducible.
+the last digits. On one device and torch build the output is reproducible (the CPU device
+runs on one torch thread for that).
 
 The numba route is the default. The environment variable QTAIM_GEN_DEVICE (a torch device,
 e.g. cuda) sends calls of at least charge_engine.GPU_MIN_POINTS points here
@@ -98,6 +99,9 @@ def _primitive_blocks(sorted_pts, coords, basis, nderiv, device):
     """Per block of the sorted points: its slice, the primitive columns whose exp-cutoff
     sphere reaches the block's bounding box (the numba route's screening; a device index
     tensor) and their _primitives rows."""
+    if torch.device(device).type == "cpu" and torch.get_num_threads() != 1:
+        # the CPU device's last digits depend on torch's thread count
+        torch.set_num_threads(1)
     gs, ge, ga, gc = basis["g_start"], basis["g_end"], basis["g_alpha"], basis["g_center"]
     glen = ge - gs
     nprim = len(basis["lmn"])
