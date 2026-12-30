@@ -455,6 +455,13 @@ def _layout_of(tmpden, pairs, device):
     return lay
 
 
+def drop_layouts():
+    """Free every layout's device memory now (gpu_kernels.end_step): a fit's pair list can
+    outlive the fit."""
+    with _LOCK:
+        _LAYOUTS.clear()
+
+
 def mbis_map(tmpden, pairs, amp, sig, dmax, device="cuda"):
     """charge_engine._mbis_map_blocks summed over its blocks, on a CUDA device: the new shell
     populations and the integral part of the new widths. amp, dmax: charge_engine._mbis_amp_dmax

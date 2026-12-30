@@ -245,6 +245,12 @@ def test_map_matches_the_numba_route_on_the_device(name, monkeypatch):
     half_p, _ = gm.mbis_map(other, pairs, amp, sig, dmax, DEVICE)
     assert np.abs(half_p - 0.5 * ref_p).max() <= 1e-11 * np.abs(ref_p).max()
     assert key in gm._LAYOUTS
+    from qtaim_gen.source.core import gpu_kernels
+
+    gpu_kernels.end_step()  # the end of a device step frees the layouts; the next call rebuilds
+    assert not gm._LAYOUTS
+    rebuilt_p, _ = gm.mbis_map(other, pairs, amp, sig, dmax, DEVICE)
+    assert np.array_equal(rebuilt_p, half_p) and key in gm._LAYOUTS
     del pairs
     gc.collect()
     assert key not in gm._LAYOUTS

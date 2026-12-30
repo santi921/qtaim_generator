@@ -15,6 +15,7 @@ e.g. cuda) sends calls of at least charge_engine.GPU_MIN_POINTS points here
 """
 
 import importlib.metadata
+import sys
 import threading
 import weakref
 
@@ -45,40 +46,64 @@ def _on_device(array, device):
 
 
 FALLBACKS = {}  # device function name -> calls that ran out of device memory since release()
+# called thousands of times per MBIS fit: after an out-of-memory they stay on the numba route
+# until the step ends, instead of failing on the device again at every call
+FIT_FUNCTIONS = {"mbis_map", "mbis_jac_blocks", "mbis_objective"}
+_off = set()  # the FIT_FUNCTIONS on the numba route until end_step()
+
+
+def _out_of_memory(e):
+    """torch.OutOfMemoryError, or a CUDA error that names it."""
+    return isinstance(e, torch.OutOfMemoryError) or "out of memory" in str(e).lower()
 
 
 def on_device(fn, *args):
-    """fn(*args), a device function, or None when the device runs out of memory: the cached
-    device memory is released, the call is counted, and the caller takes the numba route (the
-    same values within the accepted classes). That function then stays on the numba route
-    until release(), so a fit of thousands of calls does not retry each one."""
+    """fn(*args), a device function, or None when the device is out of memory: this worker's
+    cached device memory is released and the call tried once more; if that fails too the call
+    is counted and the caller takes the numba route (the same values within the accepted
+    classes). The next call of the function goes to the device again, except for the MBIS
+    fit's functions, which stay on the numba route until end_step()."""
     name = fn.__name__
-    if name in FALLBACKS:
+    if name in _off:
         return None
-    try:
-        return fn(*args)
-    except RuntimeError as e:
-        # torch.OutOfMemoryError, or a CUDA error that names it
-        if not isinstance(e, torch.OutOfMemoryError) and "out of memory" not in str(e).lower():
-            raise
+    for _ in range(2):
+        try:
+            return fn(*args)
+        except RuntimeError as e:
+            if not _out_of_memory(e):
+                raise
+        # outside the except block, where the failed call's tensors are no longer referenced
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     FALLBACKS[name] = FALLBACKS.get(name, 0) + 1
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if name in FIT_FUNCTIONS:
+        _off.add(name)
     return None
 
 
-def release():
-    """Between job folders: forget the functions an out-of-memory sent to the numba route and
-    give torch's cached device memory back, so the workers sharing a GPU do not each hold
-    their largest job's pool."""
-    FALLBACKS.clear()
+def end_step():
+    """At the end of a device step of an engine (the atom-grid passes, an MBIS fit): drop the
+    MBIS layouts and give torch's cached device memory back, so a worker holds its pool only
+    while it uses the device and not through the host steps that follow; the MBIS fit's
+    functions go to the device again."""
+    _off.clear()
+    mbis = sys.modules.get(__package__ + ".gpu_mbis")  # loaded only for a CUDA device
+    if mbis is not None:
+        mbis.drop_layouts()
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
 
+def release():
+    """After an engine's run of a job folder: end_step(), and forget the out-of-memory count,
+    which belongs to that run's metadata."""
+    end_step()
+    FALLBACKS.clear()
+
+
 def device_info(device):
     """What an engine records in its _meta when it ran with this device; "out_of_memory":
-    the device functions that fell back to the numba route in this job folder so far."""
+    the device functions with a call that fell back to the numba route in this engine run."""
     dev = torch.device(device)
     info = {"device": str(dev), "torch": torch.__version__}
     if dev.type == "cuda":

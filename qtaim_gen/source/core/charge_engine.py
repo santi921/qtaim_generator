@@ -312,6 +312,16 @@ def gpu_meta():
     return {"device": gpu_kernels.device_info(device)}
 
 
+def gpu_step_done():
+    """On the device route, give the device memory of the step that just ended back
+    (gpu_kernels.end_step): the workers sharing a GPU would otherwise each hold it through
+    the host steps that follow. Nothing on the numba route."""
+    if gpu_device(GPU_MIN_POINTS):
+        from qtaim_gen.source.core import gpu_kernels
+
+        gpu_kernels.end_step()
+
+
 def orbital_values(pts, coords, basis, block=512, cts=()):
     """Occupied MO values at every point. Points are taken in spatially compact
     blocks; per block only primitive groups whose exp-cutoff sphere reaches the
@@ -2039,6 +2049,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
                 on = how != 0.0
                 fcomp[b] += how[on] @ orbital_values(opts[on], coords, abasis) ** 2
                 t["fukui"] += time.perf_counter() - t0
+    gpu_step_done()
 
     if fukui_ok:
         fukui, fukui_meta = fukui_values(fcomp, f_energy, f_occ, f_spin)
@@ -2071,6 +2082,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
         degenerate = {"charge": mbis_degenerate(cm, cp, cs)}
         del td_m
         t["mbis_charge"] = time.perf_counter() - t0
+        gpu_step_done()
         # MBIS fuzzy: refit on the main grid (fuzzyana calls MBIS(2,0) unwrapped),
         # radial tables from the fit, then integrate like the Hirshfeld fuzzy steps
         t0 = time.perf_counter()
@@ -2100,6 +2112,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
             if open_shell:
                 fz["ms"] += h.T @ td_spin[b]
         t["mbis_fuzzy"] = time.perf_counter() - t0
+        gpu_step_done()
 
     if level1:
         from qtaim_gen.source.core.chelpg import chelpg

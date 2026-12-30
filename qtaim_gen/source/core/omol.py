@@ -2278,8 +2278,10 @@ def _run_engines(
         try:
             if qtaim_engine:
                 _run_qtaim_engine(folder, n_threads=n_threads, logger=logger, restart=restart)
+                _release_device()
             if charge_engine:
                 _run_charge_engine(folder, n_threads=n_threads, logger=logger, restart=restart, full_set=full_set)
+                _release_device()
                 _run_surface_engine(folder, n_threads=n_threads, logger=logger, restart=restart, full_set=full_set)
         finally:
             _release_wfx()
@@ -2643,8 +2645,8 @@ def _release_wfx() -> None:
 
 
 def _release_device() -> None:
-    """On the device route (QTAIM_GEN_DEVICE), give the folder's cached device memory back
-    before the worker takes its next folder (gpu_kernels.release)."""
+    """On the device route (QTAIM_GEN_DEVICE), give the cached device memory of the engine
+    that just ran back, before the next engine or folder (gpu_kernels.release)."""
     if os.environ.get("QTAIM_GEN_DEVICE"):
         from qtaim_gen.source.core import gpu_kernels
 

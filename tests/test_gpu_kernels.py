@@ -242,9 +242,10 @@ def test_charge_engine_run_on_the_device(name, full_set, device, monkeypatch):
 
 
 def test_out_of_device_memory_falls_back_to_the_numba_route(monkeypatch):
-    """A device call that runs out of memory gives the numba route's result, is counted in the
-    device metadata, and its function stays on the numba route until release(); another
-    error is raised."""
+    """A device call that runs out of memory is tried once more; if that fails too the caller
+    gets the numba route's result and the call is counted in the device metadata. The next
+    call goes to the device again, except for the MBIS fit's functions, which stay on the
+    numba route until end_step(). Another error is raised."""
     import torch
 
     from qtaim_gen.source.core import charge_engine as ce
@@ -253,11 +254,16 @@ def test_out_of_device_memory_falls_back_to_the_numba_route(monkeypatch):
     wfx, basis, pts = _load(NAMES[0])
     assert len(pts) >= ce.GPU_MIN_POINTS
     ref = ce.orbital_values(pts, wfx["coords"], basis)
+    device_values = gk.orbital_values
     calls = []
 
     def orbital_values(*args):
         calls.append(1)
         raise torch.OutOfMemoryError("CUDA out of memory")
+
+    def mbis_map(*args):
+        calls.append(1)
+        raise RuntimeError("CUDA error: out of memory")
 
     monkeypatch.setattr(gk, "orbital_values", orbital_values)
     monkeypatch.setenv("QTAIM_GEN_DEVICE", "cpu")
@@ -265,10 +271,27 @@ def test_out_of_device_memory_falls_back_to_the_numba_route(monkeypatch):
     try:
         assert np.array_equal(ce.orbital_values(pts, wfx["coords"], basis), ref)
         assert np.array_equal(ce.orbital_values(pts, wfx["coords"], basis), ref)
-        assert len(calls) == 1 and gk.FALLBACKS == {"orbital_values": 1}
+        assert len(calls) == 4 and gk.FALLBACKS == {"orbital_values": 2}
         assert gk.device_info("cpu")["out_of_memory"] == ["orbital_values"]
         rho, _, _, _ = ce.density_pass(pts, wfx["coords"], basis, wfx)  # other device functions still run
         _close(rho, ce.density(pts, wfx["coords"], basis, wfx, phi2=ref**2)[0])
+
+        def orbital_values(*args):  # noqa: F811
+            calls.append(1)
+            if len(calls) == 5:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+            return device_values(*args)
+
+        monkeypatch.setattr(gk, "orbital_values", orbital_values)
+        _close(ce.orbital_values(pts, wfx["coords"], basis), ref)  # the second try succeeds
+        assert len(calls) == 6 and gk.FALLBACKS == {"orbital_values": 2}
+
+        del calls[:]
+        assert gk.on_device(mbis_map) is None and gk.on_device(mbis_map) is None
+        assert len(calls) == 2 and gk.FALLBACKS["mbis_map"] == 1
+        gk.end_step()
+        assert gk.on_device(mbis_map) is None
+        assert len(calls) == 4 and gk.FALLBACKS["mbis_map"] == 2
         gk.release()
         assert not gk.FALLBACKS and "out_of_memory" not in gk.device_info("cpu")
 
