@@ -462,6 +462,62 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G4, CPU reference and S2 against it (2026-12-29, NERSC job 64168426, m4292, one whole CPU
+node, 128 workers x 1 thread pinned one per physical core, numba route, code at 255a62e,
+openac 440, full_set 1, 2 h 13 min; records `64168426.g4cpu.jobs.json`,
+`64157656.s2_mps_vs_cpu.txt`, `64157659.s2_nomps_vs_cpu.txt` in
+`data/engine_test_2026-12/gpu_pilot/`):
+
+- CPU node: 440 of 440 folders, run wall 7,673 s; 206.5 jobs per hour over the run, 303.5 in
+  the steady state; 1,489.6 s per job on average (median 1,288.3 s, p90 2,968.9 s); largest
+  worker 2.09 GB RSS, node 99.6 GB. Mean s per job: charge engine 1,212.3, QTAIM engine 121.1,
+  convert 59.0, surface engine 52.8.
+- The same 110 jobs, seconds per job on average (CPU node at 128 workers; GPU quarter node at
+  16 workers on one A100, the MPS run):
+
+  | | CPU node | GPU route, all 110 | GPU route, the 94 jobs without a fallback (CPU, same jobs) |
+  |---|---|---|---|
+  | whole job | 1,505.8 | 454.7 | 308.4 (1,420.9) |
+  | charge engine | 1,193.0 | 290.1 | 160.2 (1,133.8) |
+  | - derivatives | 675.4 | 145.9 | 23.9 (634.5) |
+  | - MBIS charge fit | 340.7 | 16.6 | 13.5 (331.7) |
+  | - chelpg | 72.6 | 65.6 | 62.7 (68.3) |
+  | - fuzzy_bond | 49.8 | 15.0 | 14.1 (46.6) |
+  | - becke | 20.7 | 18.4 | 17.8 (19.9) |
+  | QTAIM engine | 141.8 | 80.9 | 64.4 (130.1) |
+  | surface engine | 63.1 | 37.2 | 36.5 (58.6) |
+  | convert | 61.0 | 15.7 | 16.3 (54.1) |
+
+- Node against node [I] (the GPU node as 4 x the quarter node; not measured on a whole node):
+
+  | basis | GPU node, jobs per hour | CPU node, jobs per hour | ratio |
+  |---|---|---|---|
+  | steady state of the runs (110 against 440 jobs) | 510 (MPS), 530 (no MPS) | 303.5 | 1.68, 1.75 |
+  | job seconds of the same 110 jobs (workers x 3600 / mean) | 507 (MPS), 511 (no MPS) | 306 | 1.66, 1.67 |
+  | the same, each job at the better of its two GPU runs (1 or 2 fallback-free runs for 107 jobs) | 718 | 306 | 2.35 |
+
+  As measured the GPU node is between the gates (1x and 2x). A worker on the GPU route
+  without a fallback is 4.6x a CPU-node worker on the same jobs (median over the jobs 5.0x),
+  2.3x per node at half the workers: the device-memory fallbacks are the difference between
+  1.7x and 2.3x.
+- What is left of a fallback-free GPU-route job (308 s): QTAIM engine 64 s, chelpg 63 s,
+  surface engine 37 s, derivatives 24 s, MBIS 20 s, becke 18 s, convert 16 s, fuzzy_bond 14 s.
+  The A100 is busy 36-44% of the time, so the node is core-bound and the next gains are host
+  steps (chelpg, the QTAIM engine's host part), not the fused primitive build.
+- Host steps that use no device are slower on the CPU node (convert 61 s against 16 s, surface
+  engine 63 s against 37 s). [I] 128 workers contend for the node's memory bandwidth and
+  the file system; the quarter GPU node ran next to one other 16-worker job.
+- Values, both GPU trees against the CPU tree on the 110 jobs (`compare_trees.py`): every
+  result within roundoff or the fit's convergence floor: MBIS charges 7.8e-11 e, MBIS fuzzy
+  densities 3.9e-12, the other charges 1.6e-13 e, QTAIM values 1.0e-11 absolute, bond orders
+  1.8e-15, the jobs with fallbacks included. 0 MBIS selection flips (default selected in all
+  110 on both routes).
+- Provenance records differ between the routes: the total MBIS cycle count in 84 of 110 jobs
+  (by up to 755; 34,091 cycles in all on the GPU route, 33,746 on the CPU route), and in 3 jobs
+  the stop rule of a guess that was not selected (in 2 of them that guess converged on one
+  route only). The selected fit and its values are the same. [I] The alternative guesses'
+  paths are sensitive at roundoff level; not looked into further.
+
 G4, S2: 16 workers on one A100 (2026-12-29, NERSC jobs 64157656 with MPS and 64157659
 without, shared QOS, both on nid001168 at the same time, each with its own A100-SXM4-40GB and
 16 cores; code at 255a62e; the first 110 jobs of the openac list, full_set 1; records
@@ -502,8 +558,8 @@ without, shared QOS, both on nid001168 at the same time, each with its own A100-
 - Values: the two trees agree within roundoff on every result (`compare_trees.py`, 110 jobs:
   charges within 1.6e-13 e, MBIS charges 7.1e-14 e, fuzzy integrals 1.1e-12, QTAIM values
   1.0e-11 absolute, bond orders 1.4e-15), fallback jobs included; 0 MBIS selection
-  differences; the MBIS cycle count differs in 2 jobs (by 14 at most). The GPU tree against
-  a numba-route tree at the same commit waits for the CPU reference (64168426, running).
+  differences; the MBIS cycle count differs in 2 jobs (by 14 at most). The GPU trees against
+  the numba-route tree at the same commit: the entry above.
 - Where a worker's device memory goes (workstation A5000, one process, `charge_engine.run`
   at full_set 1, scratch `devmem_profile.py`): the process holds 0.24 GB before the first
   call (the context). 25 atoms: 1.44 GB at the end; torch's pool stays at 1.0-1.16 GB for the
