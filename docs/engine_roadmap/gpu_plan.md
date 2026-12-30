@@ -319,17 +319,17 @@ Answers (2026-12-29): [Q1] the CPU reference is run fresh in S3, same commit, da
 [Q2] a device call that runs out of device memory falls back to the numba route; [Q3] S2
 before S3.
 
-## Device memory per worker: plan (G4 follow-up, proposed 2026-12-29, not approved)
+## Device memory per worker: plan (G4 follow-up, approved 2026-12-30)
 
 Why: in S2 (Results) 16 workers fill the A100's 40 GB, 13-16 of 110 jobs run out of device
 memory, and those jobs take 41-42% of all job seconds. A worker holds torch's pool at its
-high-water mark until the end of the folder (1.4 GB at 25 atoms, 3.7 GB at 103 atoms) while
+high-water mark until the end of the folder (1.4 GB at 25 atoms, 3.6 GB at 103 atoms) while
 0.02-1.0 GB of it is live, and one out-of-memory puts that function on the numba route for
 the rest of the folder.
 
 | item | what |
 |---|---|
-| M1 | Give the pool back at the end of each device step, not only at the end of the folder: after the derivative passes (QTAIM engine and charge engine), after the Becke and orbital passes, and after the MBIS step, where the cached MBIS layout is dropped as well. Between steps a worker then holds its CUDA context (0.24 GB measured on the A5000) and nothing else |
+| M1 | Give the pool back at the end of each device step, not only at the end of the folder: after the derivative passes (QTAIM engine and charge engine), after the Becke and orbital passes, and after the MBIS step, where the cached MBIS layout is dropped as well. Between steps a worker then holds its CUDA context (0.23 GB measured on the A5000) and nothing else |
 | M2 | Out of memory: release the worker's own pool and try the call once more before the numba route; the fallback then holds for that call (per atom grid for the passes), and only for the MBIS fit's functions until the end of the MBIS step. Counted in provenance as now |
 | M3 | `throughput_nersc_gpu.slurm`: the sampler also logs device memory per process, so the next run shows what a worker holds |
 
@@ -462,6 +462,37 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G4, device memory per worker, M1-M3 (2026-12-30, local; workstation A5000 for correctness
+and the memory profile only; records `devmem_np25_m1.txt`, `devmem_np103_m1.txt` in
+`data/engine_test_2026-12/gpu_pilot/`):
+
+- M1: `gpu_kernels.end_step()` drops the MBIS layouts and gives torch's pool back;
+  `charge_engine.run` calls it after the atom-grid loop and after each of the two MBIS fits
+  (`gpu_step_done`), and the runner releases after each engine, not only after the folder.
+  M2: `gpu_kernels.on_device` releases the worker's pool and tries the call once more before
+  the numba route; the fallback holds for that call, and for `mbis_map`, `mbis_jac_blocks`
+  and `mbis_objective` until the step ends. The out-of-memory record is now per engine run.
+  M3: `throughput_nersc_gpu.slurm` logs device memory per process (`gpu_apps.log`),
+  `summarize_throughput.py` reports its mean and peak.
+- One worker's device memory over `charge_engine.run` at full_set 1, before -> after:
+
+  | | 25 atoms | 103 atoms |
+  |---|---|---|
+  | torch's pool, largest | 1.16 -> 1.02 GB | 3.40 -> 1.66 GB |
+  | torch's pool, mean over the run | 1.06 -> 0.41 GB | 2.08 -> 0.47 GB |
+  | torch's pool during chelpg | 1.16 -> 0.04 GB | 3.40 -> 0.04 GB |
+  | held by the process when the run returns | 1.40 -> 0.70 GB | 3.64 -> 0.72 GB |
+
+  The mean is over wall time, and the second runs shared the workstation's cores with the
+  test suites (their host steps took longer), so the means are not like for like; the pool
+  sizes per step are. What the process holds when the run returns (the bond-grid orbital
+  pass comes last) goes back when the runner releases after the engine.
+- Checks: `charge_engine.run` on the numba route byte-identical to trunk; both GPU test
+  files on the A5000 64 passed; the five engine suites with both GPU test files on the numba
+  route 126 passed, 3 skipped; the five engine suites with `QTAIM_GEN_DEVICE=cpu` 92 passed.
+- S2 again: submitted as job 64235154 (quarter node, shared QOS, 16 workers on one A100, MPS,
+  the same 110 jobs, code at 6af7cd4, tree `actinide_test/g4q2_16x1`).
+
 G4, CPU reference and S2 against it (2026-12-29, NERSC job 64168426, m4292, one whole CPU
 node, 128 workers x 1 thread pinned one per physical core, numba route, code at 255a62e,
 openac 440, full_set 1, 2 h 13 min; records `64168426.g4cpu.jobs.json`,
@@ -561,10 +592,10 @@ without, shared QOS, both on nid001168 at the same time, each with its own A100-
   differences; the MBIS cycle count differs in 2 jobs (by 14 at most). The GPU trees against
   the numba-route tree at the same commit: the entry above.
 - Where a worker's device memory goes (workstation A5000, one process, `charge_engine.run`
-  at full_set 1, scratch `devmem_profile.py`): the process holds 0.24 GB before the first
-  call (the context). 25 atoms: 1.44 GB at the end; torch's pool stays at 1.0-1.16 GB for the
+  at full_set 1, scratch `devmem_profile.py`): the process holds 0.23 GB before the first
+  call (the context). 25 atoms: 1.40 GB at the end; torch's pool stays at 1.0-1.16 GB for the
   whole run with 0.02-0.17 GB of it in use between device calls (0.71 GB at most inside one,
-  `density_derivatives`). 103 atoms: 3.73 GB at the end; the pool is 1.3 GB until the MBIS
+  `density_derivatives`). 103 atoms: 3.64 GB at the end; the pool is 1.3 GB until the MBIS
   step and 3.4 GB from there to the end of the job, through chelpg and fuzzy_bond (44 of
   135 s, host only); in use 0.17-0.26 GB before the MBIS step, 2.18 GB at most (building the
   MBIS layout), 0.88-1.02 GB after the fit (the cached layout, no longer needed).
