@@ -75,12 +75,14 @@ if [ "$DEVICE" != none ]; then
   fi
 fi
 
-# every 15 s: RSS of every process of this user (epoch pid ppid kB command), and per GPU its
-# utilisation and memory in use (epoch index percent MiB)
+# every 15 s: RSS of every process of this user (epoch pid ppid kB command), per GPU its
+# utilisation and memory in use (epoch index percent MiB), and the device memory of every
+# process on the job's GPUs (epoch pid MiB)
 ( while true; do
     t=$(date +%s)
     ps -u $USER -o pid=,ppid=,rss=,comm= | awk -v t=$t '{print t, $1, $2, $3, $4}' >> $TREE/rss.log
     nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader,nounits | awk -F', ' -v t=$t '{print t, $1, $2, $3}' >> $TREE/gpu.log
+    nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits | awk -F', ' -v t=$t '{print t, $1, $2}' >> $TREE/gpu_apps.log
     sleep 15
   done ) &
 SAMPLER=$!

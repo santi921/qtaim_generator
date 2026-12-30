@@ -11,8 +11,9 @@ started (orca_2mkl, Multiwfn) counted to it, and the largest sum over the node, 
 Only completions logged during this run count (gbw_analysis.log is appended to by every run).
 Also the mean seconds per job of each timings.json entry of 1 s or more; and for a GPU-route
 run (throughput_nersc_gpu.slurm): the mean utilisation of the GPUs over the steady state and
-the largest memory in use on one GPU, from gpu.log, and the jobs in which a device call fell
-back to the numba route for lack of device memory (provenance.json).
+the largest memory in use on one GPU, from gpu.log, the device memory per process, from
+gpu_apps.log, and the jobs in which a device call fell back to the numba route for lack of
+device memory (provenance.json).
 """
 
 import json
@@ -72,6 +73,22 @@ def gpu_stats(path, lo, hi):
                 util.append(float(p[2]))
     return {"gpu_util_steady_pct": round(float(np.mean(util)), 1) if util else None,
             "gpu_mem_peak_gb": round(mem / 1024, 2)}
+
+
+def gpu_process_stats(path, lo, hi):
+    """From gpu_apps.log (lines "epoch pid MiB"): the device memory one process holds, as the
+    mean over the processes and samples between lo and hi and the largest over the run."""
+    held, peak = [], 0.0
+    with open(path) as f:
+        for line in f:
+            p = line.split()
+            if len(p) != 3:
+                continue
+            peak = max(peak, float(p[2]))
+            if lo <= float(p[0]) <= hi:
+                held.append(float(p[2]))
+    return {"gpu_process_mem_mean_gb": round(float(np.mean(held)) / 1024, 2) if held else None,
+            "gpu_process_mem_peak_gb": round(peak / 1024, 2)}
 
 
 def job_stats(folders):
@@ -147,6 +164,9 @@ def tree_stats(tree):
     if os.path.exists(gpu):
         window = (lo, hi) if len(ends) else (run["start"], run["end"])
         out.update(gpu_stats(gpu, *window))
+        apps = os.path.join(tree, "gpu_apps.log")
+        if os.path.exists(apps) and os.path.getsize(apps):
+            out.update(gpu_process_stats(apps, *window))
     out.update(job_stats(folders))
     return out
 
