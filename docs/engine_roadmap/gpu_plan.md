@@ -462,6 +462,71 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G4, S2 again with M1-M3 (2026-12-30, NERSC job 64235154, gen0039_g shared QOS, 16 workers x
+1 thread on 16 physical cores and one A100-SXM4-40GB through MPS, node nid002232, code at
+6af7cd4, the same first 110 jobs of the openac list, full_set 1, 40 min; records
+`64235154.s2r.jobs.json`, `64235154.s2r.gpu.log`, `64235154.s2r.gpu_apps.log`,
+`64235154.s2r_vs_s2mps.txt`, `64235154.s2r_vs_cpu.txt`, `analyze_rerun.py` in
+`data/engine_test_2026-12/gpu_pilot/`). "Before" below is the MPS run of S2 (job 64157656,
+code at 255a62e):
+
+- 110 of 110 folders. Before -> now:
+
+  | | before | now |
+  |---|---|---|
+  | run wall | 4,079 s | 2,256 s |
+  | jobs per hour, whole run / steady state | 97.1 / 127.6 | 175.6 / 230.3 |
+  | s per job, mean / median / p90 | 454.7 / 350.0 / 725.5 | 269.9 / 224.7 / 476.9 |
+  | job seconds, all 110 jobs | 50,016 s | 29,688 s |
+  | jobs with an out-of-memory fallback | 16 | 2 |
+  | GPU utilisation, steady state | 35.8% | 61.5% |
+  | device memory in use, mean over the whole run | 26.6 GB | 21.1 GB |
+  | samples at 38 GB or more, whole run | 18% | 2% (3 of 146) |
+  | device memory per worker process, mean / largest | not logged | 1.49 / 5.46 GB |
+  | largest worker RSS | 2.84 GB | 2.61 GB |
+
+  The 39,241 s estimate (each fallback job at its clean time in the other S2 run) is beaten
+  by 24%: the 16 jobs that fell back before went from 21,030 s to 6,099 s, and the other 94
+  from 28,986 s to 23,588 s (308.4 -> 250.9 s per job).
+- The two fallbacks are both `density_derivatives` in the QTAIM engine and both in the first
+  wave: the 16 workers start their first folder within 3 s of each other, reach the QTAIM
+  pass together, and the three samples at 38 GB or more (peak 39.15 GB) are 120-170 s after
+  that start. After the first wave the largest sample is 35.2 GB and nothing falls back. The
+  two jobs spent 175 and 186 s in the QTAIM engine; the other 108 average 46.5 s (largest
+  160 s). The least a worker process holds over the run is 0.50-0.51 GB.
+- `gpu_apps.log` works under MPS: it lists the 16 worker processes and the MPS server
+  (32 MiB).
+- The 94 jobs with no fallback in either run, mean s per job before -> now: QTAIM engine
+  64.4 -> 42.8, surface engine 36.5 -> 27.6, MBIS charge fit 13.5 -> 9.3, convert 16.3 -> 9.4,
+  time outside the timed steps 27.3 -> 14.7, ORCA parse 3.7 -> 7.1; unchanged: chelpg
+  62.7 -> 61.8, Becke 17.8 -> 17.4, derivative pass 23.9 -> 23.1, IBSI 9.0 -> 8.7. The
+  host-only compute steps are the same, so the cores were as fast on both days. [I] Convert
+  and the untimed part are file work (16 s of the 57 s gained) and the node and day differ;
+  the device steps (38 s) may have gained from the memory headroom, which this run cannot
+  separate from the node.
+- Mean s per job now (all 110): charge engine 157.6 (chelpg 65.3, derivative pass 24.4, Becke
+  18.2, fuzzy_bond 13.3, MBIS charge fit 10.1, IBSI 9.0, MBIS fuzzy refit 6.5, Fukui 4.8,
+  Hirshfeld 3.8), QTAIM engine 48.9, surface engine 29.6, convert 10.8, ORCA parse 7.8. The
+  host steps bind: chelpg alone is 24% of a job.
+- Against the CPU node (job 64168426, the same 110 jobs: 1,505.8 s per job): a GPU-route
+  worker is 5.6x a CPU-node worker by job seconds (per job: median 5.9x, 1.6x to 10.0x).
+  [I] Node against node, the GPU node taken as 4 x the quarter node: steady state 921 against
+  303.5 jobs per hour = 3.0x; by job seconds 64 x 3600 / 269.9 = 854 against 128 x 3600 /
+  1,505.8 = 306 jobs per hour = 2.8x. Before the fix these were 1.7x. The whole GPU node is
+  not measured yet (S3).
+- Values (`compare_trees.py`, 110 jobs). Against the S2 MPS tree: everything at roundoff
+  (charges 1.5e-13 e, MBIS charges 6.4e-14 e, fuzzy integrals 9.1e-13, QTAIM 1.0e-11 abs, bond
+  orders 1.4e-15), 0 MBIS selection differences, the MBIS cycle count differs in 1 job; the
+  only structural difference is the out-of-memory record. Against the CPU tree: as for S2
+  (MBIS charges 7.8e-11 e, MBIS fuzzy 3.9e-12, other charges 1.6e-13 e, QTAIM 1.0e-11 abs,
+  bond orders 1.8e-15), 0 selection flips, cycle counts differ in 84 of 110 jobs (34,105
+  against 33,746 in total).
+- S3 submitted: job 64240119 (one whole GPU node, regular QOS, 64 workers x 1 thread, 4 A100
+  through MPS, openac 440, full_set 1, code at 6af7cd4, tree `actinide_test/g4s3_64x1`). The
+  CPU reference stays job 64168426 (2026-12-29, code at 255a62e) unless a rerun is asked
+  for: Q1 wanted the same commit and day, the commits since then do not touch the numba
+  route (`charge_engine.run` byte-identical to trunk at both), the day differs.
+
 G4, device memory per worker, M1-M3 (2026-12-30, local; workstation A5000 for correctness
 and the memory profile only; records `devmem_np25_m1.txt`, `devmem_np103_m1.txt` in
 `data/engine_test_2026-12/gpu_pilot/`):
