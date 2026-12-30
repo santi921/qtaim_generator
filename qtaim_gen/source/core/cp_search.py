@@ -447,7 +447,8 @@ PATH_STEP = 0.03  # Bohr, pathstepsize
 PATH_END = 0.05  # Bohr, discritpathfin
 PATH_MAXPT = 451  # maxpathpttry
 NCP_ATOM_DIST = 0.15 / B2A  # NCP2atmidx: a nucleus within 0.15 Angstrom
-ENGINE_PATH_STEP = 0.10  # Bohr, engine mode after the first step (0 of 1,671 BCPs changed end CPs vs 0.03)
+ENGINE_PATH_STEP = 0.10  # Bohr, engine mode, from points ENGINE_PATH_NEAR or more from the BCP
+ENGINE_PATH_NEAR = 0.5  # Bohr; closer to the BCP the engine steps PATH_STEP, as Multiwfn
 ENGINE_PATH_MAXPT = 600  # 60 Bohr of path, as 2000 points at PATH_STEP
 
 
@@ -472,17 +473,17 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
     points, and per BCP the connected atoms as BCP2atmidx assigns them (both
     paths must end at nuclear CPs mapped to atoms, else (-1, -1)).
 
-    mode="engine" takes RK2 steps of ENGINE_PATH_STEP after the first and
+    mode="engine" steps PATH_STEP from points within ENGINE_PATH_NEAR of the
+    BCP, where paths to different atoms separate, and ENGINE_PATH_STEP beyond; it
     removes Multiwfn's three failure modes: only nuclear CPs end a path
     (Multiwfn also stops at any other CP within PATH_END), a rho decrease halves
-    that path's step and retries from the last point (down to step / 64), and up
+    that path's steps and retries from the last point (down to 1/64), and up
     to ENGINE_PATH_MAXPT points. Also returns the number of points at which the
     gradient was evaluated."""
     engine = mode == "engine"
     if mode not in ("multiwfn", "engine"):
         raise ValueError(f"unknown path mode {mode!r}")
     maxpt = ENGINE_PATH_MAXPT if engine else PATH_MAXPT
-    step = ENGINE_PATH_STEP if engine else PATH_STEP
     nevals = 0
     pos = cps["pos"]
     targets = np.flatnonzero(cps["type"] == 0) if engine else np.arange(len(pos))
@@ -497,7 +498,8 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
         x = np.concatenate([pos[bcps] + PATH_STEP * v, pos[bcps] - PATH_STEP * v])
         x_prev = np.concatenate([pos[bcps], pos[bcps]])
         rho_old = np.concatenate([d["rho"], d["rho"]])
-        h = np.full(2 * nb, step)
+        origin = np.concatenate([pos[bcps], pos[bcps]])
+        scale = np.ones(2 * nb)
         owner = np.concatenate([bcps, bcps])
         slot = np.concatenate([np.zeros(nb, dtype=np.int64), np.ones(nb, dtype=np.int64)])
         row = np.concatenate([np.arange(nb), np.arange(nb)])
@@ -523,9 +525,9 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
             ok = rho >= rho_old[active]
             if engine:
                 back = active[~ok]
-                h[back] *= 0.5
+                scale[back] *= 0.5
                 x[back] = x_prev[back]
-                retry = back[h[back] >= step / 64]
+                retry = back[scale[back] >= 1 / 64]
                 # a retried path steps again from its last accepted point
                 if len(retry):
                     gr = density_derivatives(x[retry], wfx, basis, hessian=False)["gradient"]
@@ -537,12 +539,16 @@ def bond_paths(cps, wfx, basis, mode="multiwfn"):
             else:
                 active, k1 = active[ok], k1[ok]
             k1 = k1 / np.linalg.norm(k1, axis=1)[:, None]
-            mid = density_derivatives(x[active] + 0.5 * h[active, None] * k1, wfx, basis, hessian=False)
+            h = scale[active] * PATH_STEP
+            if engine:
+                far = np.linalg.norm(x[active] - origin[active], axis=1) >= ENGINE_PATH_NEAR
+                h = np.where(far, scale[active] * ENGINE_PATH_STEP, h)
+            mid = density_derivatives(x[active] + 0.5 * h[:, None] * k1, wfx, basis, hessian=False)
             nevals += len(active)
             k2 = mid["gradient"]
             rho_old[active] = mid["rho"]
             x_prev[active] = x[active]
-            x[active] += h[active, None] * k2 / np.linalg.norm(k2, axis=1)[:, None]
+            x[active] += h[:, None] * k2 / np.linalg.norm(k2, axis=1)[:, None]
     atom = ncp_atoms(cps, wfx["coords"])
     pairs = np.full((nb, 2), -1, dtype=np.int64)
     for b in range(nb):
