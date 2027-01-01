@@ -413,12 +413,29 @@ def test_dedup_stages_drops_repeats_of_earlier_seeds_only():
     nuc = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     a = np.array([[0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]])
     b = np.array([[0.5, 0.0, 0.0], [0.25, 0.0, 0.0], [-0.0, 0.0, 0.0]])
-    out, dropped = _dedup_stages([("nuclei", nuc), ("a", a), ("b", b)])
-    assert dropped == [0, 2, 1]
+    # a tiny thin radius leaves only the bitwise rule; -0.0 is a different bit pattern, so not
+    # a repeat, but at distance 0 it is thinned
+    out, repeats, thinned = _dedup_stages([("nuclei", nuc), ("a", a), ("b", b)], thin=1e-9)
+    assert repeats == [0, 2, 1] and thinned == [0, 0, 1]
     assert np.array_equal(out[0][1], nuc)
     assert np.array_equal(out[1][1], a[:1])
-    # -0.0 is a different bit pattern: kept (a harmless extra seed)
-    assert np.array_equal(out[2][1], b[1:])
+    assert np.array_equal(out[2][1], b[1:2])
+
+
+def test_dedup_stages_thins_seeds_close_to_an_earlier_kept_seed():
+    from qtaim_gen.source.core.cp_search import SEED_THIN, _dedup_stages
+
+    nuc = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    # 0.15 from a nucleus; 0.25 from it (kept); 0.19 from that kept seed; 0.15 from 1.0 across a
+    # cell boundary (0.85 and 1.0 lie in cells 4 and 5 of 0.2 Bohr); exactly SEED_THIN from 2.0
+    a = np.array([[0.15, 0.0, 0.0], [0.25, 0.0, 0.0], [0.44, 0.0, 0.0], [1.0, 0.0, 0.0], [0.85, 0.0, 0.0],
+                  [2.0, 0.0, 0.0], [2.0, SEED_THIN, 0.0]])
+    b = np.array([[1.0, 0.0, 0.0], [1.6, 0.0, 0.0], [2.95, 0.0, 0.0]])
+    out, repeats, thinned = _dedup_stages([("nuclei", nuc), ("a", a), ("b", b)])
+    assert np.array_equal(out[0][1], nuc)
+    assert out[1][1].tolist() == [[0.25, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+    assert out[2][1].tolist() == [[1.6, 0.0, 0.0]]
+    assert repeats == [0, 0, 1] and thinned == [0, 4, 1]
 
 
 def test_superset_search_is_independent_of_thread_count_and_counts_every_seed():
