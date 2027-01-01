@@ -629,7 +629,19 @@ every variant; scripts and outputs in data/engine_test_2026-12/qtaim3b):
     (412 s at 3a, -5.4%). Mean core-s per job 680.9 -> 643.3, wall 3,609 -> 3,495 s,
     steady-state throughput 656 -> 732 jobs per hour; part of that is noise (the untouched
     charge engine and convert steps moved -3.6% and +8.4%).
-- Remaining for 3b: LRC tm_react 168 run and water shell 1875 (LRC down 2026-12-28).
+- LRC tier 2, 1,500 jobs (5A_elytes, rgd_uks, tm_react; 2026-12-29, qtaim_verify_stored.py
+  --engine with the 3a and 3b code; ORCA 6.0.1 orca_2mkl restored on LRC first, it had gone in the
+  outage; scripts in data/engine_test_2026-12/qtaim3b, compare_lrc.py): all 1,500 ok in both. Water
+  shell 1875 identical (the 0.0115 Bohr BCP-RCP pair kept). Thinning lost CPs on one job
+  (2114_C4H7N): Poincare-Hopf failed, one reseed round (sphere128) restored the same set. The 0.10
+  Bohr path step moved one end of an engine-only BCP in 4 jobs (rho 0.005-0.010, e.g. 1527_In+3
+  127_135 -> 117_127). Engine QTAIM time 25,373 -> 20,041 s (1.27x).
+- Path step check on those 4 jobs (LRC job 29380221, 2026-12-30, path_step_check.py at 895b8e7): a
+  0.01 Bohr reference gives 3a's pair in all 4; 0.03 Bohr within 0.3, 0.5 or 1.0 Bohr of the BCP
+  and 0.10 beyond still gives 3b's pair (1.0 Bohr leaves one BCP unpaired), so the paths part
+  farther out. Decided 2026-12-30: drop the path step change; 3b = seed thinning only, bond paths
+  as in 3a (bitwise on the test fixtures). The NERSC numbers above include the 0.10 Bohr step;
+  LRC tier 2, LRC tm_react and NERSC openac are rerun on the thinning-only code.
 
 | Option | Prototype gain | What to measure before deciding |
 |---|---|---|
@@ -638,7 +650,7 @@ every variant; scripts and outputs in data/engine_test_2026-12/qtaim3b):
 | MBIS stopping rule (agreed 2026-11-27, P1c): done in 2.6 (chord distance rule, ENGINE_VERSION 11). Measured: openac 440 within the accepted fixed-point clusters; the LRC Re4 job still runs both fits to their caps (phase 2b cluster run) | - | - |
 | MBIS map continuity: smooth MBIS_DENCUT and the reach cutoffs so actinide fits stop landing on different members of a fixed-point cluster (2.6 results). Explored at the end of 3a and parked (2026-12-28): removing the cut ends the clusters but moves charges up to 0.099 e; see 3a results above | none (reproducibility, up to 3e-4 e on Pu) | - |
 | QTAIM: drop seeds within 0.2 Bohr of an earlier seed; stop a seed within 0.03 Bohr of a CP of an earlier stage | 1.4-1.8x fewer Newton evaluations | CP-set changes on the LRC tier 2 set; the 0.0115 Bohr BCP-RCP case |
-| Bond paths: RK2 step 0.10 Bohr (stop radius unchanged) | 3.3x fewer evaluations | end-CP changes; 0 of 1,671 BCPs so far |
+| Bond paths: RK2 step 0.10 Bohr (stop radius unchanged). Dropped 2026-12-30: 4 of 1,500 LRC tier 2 jobs end a weak BCP path at a different atom than a 0.01 Bohr reference (3a agrees with it); a 0.03 Bohr step near the BCP does not help. Possible later: fine step for weak BCPs only, or an error-controlled step | 3.3x fewer evaluations | end-CP changes; 4 of 1,500 jobs changed |
 
 Not pursued: angular pruning of inner shells (changes every stored value), ESP screening at
 1e-10 a.u. (6-14% fewer pairs), killing vacuum seeds by density (3-6%), contracted-shell

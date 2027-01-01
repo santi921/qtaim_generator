@@ -106,25 +106,6 @@ def test_bond_path_pairs_match_multiwfn(job, mode):
     assert (bp["ncp_atom"][res["type"] == 0] >= 0).all()
 
 
-def test_engine_paths_step_fine_near_the_bcp(monkeypatch):
-    from qtaim_gen.source.core import cp_search
-
-    wfx, basis, _ = _load("rmechdb_652_step10_0_2")
-    res = cp_search.search(wfx, basis)
-
-    def run(near, step):
-        monkeypatch.setattr(cp_search, "ENGINE_PATH_NEAR", near)
-        monkeypatch.setattr(cp_search, "ENGINE_PATH_STEP", step)
-        return cp_search.bond_paths(res, wfx, basis, mode="engine")
-
-    fine, near_inf = run(0.0, cp_search.PATH_STEP), run(np.inf, 0.10)
-    coarse, default = run(0.0, 0.10), run(0.5, 0.10)
-    assert near_inf["evaluations"] == fine["evaluations"]
-    assert np.array_equal(near_inf["ends"], fine["ends"]) and np.array_equal(near_inf["npts"], fine["npts"])
-    assert coarse["evaluations"] < default["evaluations"] < fine["evaluations"]
-    assert np.array_equal(default["atoms"], fine["atoms"])
-
-
 def test_fortran_e_format():
     from qtaim_gen.source.core.cp_search import _fe
 

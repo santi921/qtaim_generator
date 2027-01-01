@@ -80,8 +80,7 @@ ENGINE_CHANGES = {
                  "layouts match"},
     13: {"added": frozenset(), "changed": frozenset({"qtaim"}),
          "note": "QTAIM engine: a seed within 0.2 Bohr of an earlier kept seed is dropped before Newton "
-                 "(was: only bitwise repeats); bond paths take RK2 steps of 0.10 Bohr from points 0.5 Bohr "
-                 "or more from the BCP (0.03 closer, as before), at most 600 points (60 Bohr, as before)"},
+                 "(was: only bitwise repeats)"},
 }
 
 
