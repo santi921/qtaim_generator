@@ -592,19 +592,28 @@ def esp_pairs(wfx, basis, cutoff=60.0, tol=SCREEN_TOL):
                         basis["g_end"], basis["lmn"], dmat, cutoff, tol, HIDX, NTRI, HORDER, HBOUND_W)
 
 
-def electrostatic_potential(pts, wfx, basis, pairs=None, boys_mode="exact", block=None):
+def electrostatic_potential(pts, wfx, basis, pairs=None, boys_mode="exact", block=None, device=None):
     """(esp_nuc, esp_e, esp_total) at each point, as showptprop prints them.
     The EDF core density is left out, as Multiwfn does. boys_mode="exact" runs the blocked
     kernel (_esp_e_blocked) on the points in Morton order; "reference" and "multiwfn" run the
     per-point kernel (_esp_e_points). Points are split into blocks run on
     numba.get_num_threads() workers; each point's sum is independent of the blocking, so the
-    output does not depend on the thread count."""
+    output does not depend on the thread count. device: a CUDA torch device for the
+    electronic part in "exact" mode (core/gpu_esp.py, roundoff-level against the blocked
+    kernel); out of device memory the numba route runs (gpu_kernels.on_device)."""
     from qtaim_gen.source.core.charge_engine import _morton_order
 
     pts = np.ascontiguousarray(pts, dtype=float)
     if pairs is None:
         pairs = esp_pairs(wfx, basis)
     mode = _BOYS_MODES[boys_mode]
+    if device and str(device).startswith("cuda") and mode == BOYS_EXACT:
+        from qtaim_gen.source.core import gpu_esp, gpu_kernels
+
+        ele = gpu_kernels.on_device(gpu_esp.esp_e_points, pts, pairs, device)
+        if ele is not None:
+            nuc = nuclear_esp(pts, wfx["coords"], wfx["zeff"])
+            return nuc, ele, nuc + ele
     ele = np.empty(len(pts))
     nthreads = numba.get_num_threads()
     if mode == BOYS_EXACT:

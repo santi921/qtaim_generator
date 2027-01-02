@@ -125,7 +125,9 @@ def fit_charges(pts, esp, coords, total_charge):
 
 def chelpg(wfx, basis, boys_mode="exact"):
     """(CHELPG charges, _meta entry) for a wavefunction from charge_engine.read_wfx /
-    prepare_basis."""
+    prepare_basis. On the device route (charge_engine.gpu_device) the ESP at the fit points
+    is evaluated on the device."""
+    from qtaim_gen.source.core.charge_engine import gpu_device
     from qtaim_gen.source.core.esp import electrostatic_potential
 
     t = {}
@@ -134,7 +136,7 @@ def chelpg(wfx, basis, boys_mode="exact"):
     pts = chelpg_points(coords, chelpg_radii(wfx["atnums"]))
     t["points"] = time.perf_counter() - t0
     t0 = time.perf_counter()
-    esp = electrostatic_potential(pts, wfx, basis, boys_mode=boys_mode)[2]
+    esp = electrostatic_potential(pts, wfx, basis, boys_mode=boys_mode, device=gpu_device(len(pts)))[2]
     t["esp"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     q, diag = fit_charges(pts, esp, coords, float(wfx["zeff"].sum()) - basis["nelec"])

@@ -2120,6 +2120,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
         t0 = time.perf_counter()
         q_chelpg, chelpg_meta = chelpg(wfx, basis)
         t["chelpg"] = time.perf_counter() - t0
+        gpu_step_done()
 
     t0 = time.perf_counter()
     labels = atom_labels(atnums)
