@@ -2,8 +2,9 @@
 
 esp._esp_e_blocked as one numba-cuda kernel: one thread per point, the pairs in list order
 inside the thread, so a point's sum has the numba route's order and an evaluation repeats bit
-for bit on one device. The Boys function and the Hermite orders 0-2 are that kernel's
-arithmetic. Orders 3-10 use the closed form of the McMurchie-Davidson recursion,
+for bit on one device. The Boys function and the Hermite orders 0-6 are that kernel's
+arithmetic (orders 3-6: core/gpu_esp_contract.py, esp_contract.py's statements for one
+point). Orders 7-10 use the closed form of the McMurchie-Davidson recursion,
 
   R^0_tuv = sum_ijk a(t,i) a(u,j) a(v,k) X^(t-2i) Y^(u-2j) Z^(v-2k) G_(t+u+v-i-j-k),
   G_m = (-2p)^m F_m,  a(t,i) = t! / (2^i i! (t-2i)!),
@@ -23,6 +24,7 @@ from numba import cuda, float64
 
 from qtaim_gen.source.core.esp import _INV_FACT, _RDEN, BOYS_TABLE_STEP, FAR_T, NEAR_EXP, NEAR_TABLE
 from qtaim_gen.source.core.esp_hermite import LMAX_PAIR
+from qtaim_gen.source.core.gpu_esp_contract import contract3, contract4, contract5, contract6
 
 ESP_CHUNK = 1 << 16  # points per kernel launch
 ESP_THREADS = 128
@@ -50,7 +52,9 @@ def _axis(x, n, a):
             a[t, i] = v
 
 
-@cuda.jit
+# cached on disk: compiling it takes about 11 s a process. numba keys the cache on this file
+# only, so touch it after regenerating gpu_esp_contract.py
+@cuda.jit(cache=True)
 def _esp_e(pts, p_exp, p_ctr, pref, L, off, D, tabt, etab, rden, far_t, out):
     ip = cuda.grid(1)
     if ip >= out.shape[0]:
@@ -118,6 +122,14 @@ def _esp_e(pts, p_exp, p_ctr, pref, L, off, D, tabt, etab, rden, far_t, out):
                       + F[1] * (a1 * D[base + 1] * x + a1 * D[base + 2] * y + a1 * D[base + 3] * z + dt)
                       + F[2] * (x * (a2 * D[base + 4] * x + a2 * D[base + 5] * y + a2 * D[base + 6] * z)
                                 + y * (a2 * D[base + 7] * y + a2 * D[base + 8] * z) + a2 * D[base + 9] * z * z))
+        elif N == 3:
+            total += contract3(x, y, z, F, D, base, pk, p)
+        elif N == 4:
+            total += contract4(x, y, z, F, D, base, pk, p)
+        elif N == 5:
+            total += contract5(x, y, z, F, D, base, pk, p)
+        elif N == 6:
+            total += contract6(x, y, z, F, D, base, pk, p)
         else:
             fac = 1.0
             for m in range(N + 1):
