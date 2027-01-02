@@ -534,6 +534,73 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G5, E1-E4: the ESP kernel (2027-01-01; NERSC job 64346873, gen0039_g shared QOS, one
+A100-SXM4-40GB, code at 6af7cd4 with the scratch prototype, 26 min; local checks on the
+workstation, A5000 for correctness only; records `64346873.esp_proto.txt`,
+`64346873.esp_proto.threads.txt`, `esp_proto.py`, `esp_bench.py` in
+`data/engine_test_2026-12/gpu_pilot/`):
+
+- E1, the prototype on the A100 (closed form for orders 3-10), the 12-job ladder, host at 1
+  thread on the node's EPYC 7763 (timed on 4,096 points in whole blocks spread over the grid):
+
+  | job | atoms | fit points | pairs | host s | device s | cores replaced | pair build s (host) |
+  |---|---|---|---|---|---|---|---|
+  | PuNO5Cl3 TZVPD | 10 | 9,107 | 18,352 | 1.0 | 0.12 | 9 | 0.24 |
+  | NpN6O18 TZVPP | 25 | 15,216 | 81,841 | 6.7 | 0.69 | 10 | 0.36 |
+  | CmC16N8S8 TZVP | 38 | 23,338 | 172,541 | 19.7 | 1.21 | 16 | 0.67 |
+  | CmC16N8S8 TZVPP | 38 | 22,247 | 177,146 | 19.1 | 1.25 | 15 | 0.66 |
+  | BkC28H32 TZVPP | 61 | 26,159 | 198,730 | 23.2 | 1.18 | 20 | 0.51 |
+  | AmC27N2H42I SVP | 73 | 30,994 | 123,424 | 13.6 | 0.62 | 22 | 0.40 |
+  | NpC27N2H42I TZVPP | 73 | 30,683 | 124,281 | 13.9 | 0.63 | 22 | 0.39 |
+  | NpSi6C33H63 TZVP | 103 | 44,233 | 369,033 | 64.6 | 2.89 | 22 | 0.88 |
+  | AmC58H52N2S4 TZVP | 118 | 52,592 | 595,532 | 123.4 | 4.95 | 25 | 1.14 |
+  | UC58H52N2S4 TZVPP | 118 | 53,130 | 649,178 | 138.3 | 5.67 | 24 | 2.01 |
+  | UC72H60N3P6Se6 SVP | 148 | 68,529 | 384,290 | 80.7 | 3.27 | 25 | 1.59 |
+  | UC84N3H114O9 SVP | 211 | 72,753 | 485,682 | 90.7 | 2.63 | 34 | 0.64 |
+
+  Summed: host 594.9 s, device 25.1 s (23.7 cores replaced), and the pair build, which
+  stays on the host, 9.5 s, so the ESP of chelpg goes from 604 s to 35 s on these jobs.
+  Largest difference from the host 2.5e-15 of the largest ESP; every repeat bit for bit.
+  torch's pool at most 82 MiB; the process 576-706 MiB over the 12 jobs (no release between
+  them). First call, with the kernel's compilation, 8.4 s.
+
+  | Hermite order | % of host time | % of device time | cores replaced |
+  |---|---|---|---|
+  | 0-2 | 59 | 16 | 86 |
+  | 3-6 | 39 | 82 | 11 (5-13 by job) |
+  | 7-10 | 2 | 2 | 20 |
+
+  Threads per block (3 jobs, device s): 32, 64 and 128 the same within 2% apart from the
+  smallest job (0.12-0.14 s), 256 12-22% slower, 512 39% slower on the largest job. 128 stays.
+- E2, taken: orders 3-6 bind on the A100. `scripts/gen_esp_contract.py` also writes
+  `core/gpu_esp_contract.py`, the host's straight-line statements for one point as device
+  functions; the closed form stays for orders 7-10. On the A5000 the device time of orders
+  3-6 falls 1.5-2.2x and the kernel's 1.6x (0.238 -> 0.153 s at 15 atoms, 0.880 -> 0.550 s
+  at 25 atoms); the process holds the same memory (288-290 MiB). The kernel now takes 11 s
+  to compile, so it is cached on disk (`cache=True`: 0.5 s in the next process). Its A100
+  numbers come with E5.
+- E3: `core/gpu_esp.py` (`esp_e_points`, a launch per 65,536 points);
+  `esp.electrostatic_potential(..., device=)` sends the exact-Boys electronic part through
+  `gpu_kernels.on_device` for a CUDA device, `chelpg.chelpg` passes
+  `charge_engine.gpu_device(len(pts))`, `charge_engine.run` releases the device memory after
+  chelpg. The QTAIM engine's and the surface engine's ESP calls are unchanged.
+- E4: `tests/test_gpu_esp.py`. Without a GPU: the kernel under the simulator against
+  `_esp_e_blocked` within 1e-12 of the largest value (random pairs of every order 0-10 at
+  points on both Boys branches, repeated bit for bit; a fixture's pairs of each order at some
+  of its fit points), the switch (no device call off CUDA, in the other Boys modes or without
+  the argument), the out-of-memory fallback (the numba route's values, counted). On a GPU:
+  all of a fixture's pairs at all its fit points, in one and in several launches; every
+  order; chelpg on the device within 1e-10 e with the same fit points and condition number.
+- Checks (workstation): `charge_engine.run` on the numba route byte-identical to trunk;
+  `tests/test_gpu_esp.py` on the A5000 8 passed; the engine suites with the three GPU test
+  files on the numba route 157 passed, 8 skipped; in a copy of the CI environment (no torch,
+  no parsl) the new file skips and test_esp, test_chelpg pass. `charge_engine.run` at
+  full_set 1 on PuN3O11 SVP, device route against numba route: chelpg 1.4e-12 e, every other
+  key at the levels of G4.
+- E5 submitted: job 64348920 (quarter node, shared QOS, 16 workers on one A100 through MPS,
+  the 110 jobs of S2, code at 5853307, tree `actinide_test/g5q_16x1`; then the repo kernel on
+  the ladder, `esp_bench.py`). Reference: the S2 rerun, tree `actinide_test/g4q2_16x1`.
+
 G4, S3: the gate (2026-12-30, NERSC job 64240119, gen0039_g regular QOS, one whole GPU node
 nid001845, 64 workers x 1 thread on 64 physical cores and 4 A100-SXM4-40GB through MPS, code
 at 6af7cd4, openac 440, full_set 1, 53 min; against the CPU node of job 64168426, 128 x 1,
