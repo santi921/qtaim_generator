@@ -343,7 +343,7 @@ and the run's job seconds against the 39,241 s estimate. S3 after that.
 Not in this plan: the fused primitive build (F2), which halves the derivative pass's peak
 (0.34 / 0.69 GB against 0.72 / 1.23 GB) and stays a G4 outcome.
 
-## ESP kernel on the device: plan (G5, proposed 2027-01-01)
+## ESP kernel on the device: plan (G5, approved 2027-01-01)
 
 Why: after G4 the GPU node is core-bound (GPU utilisation 60%). A job outside the first wave
 takes 240 s there, 57 s of it in chelpg, and 99% of chelpg is the electronic ESP at the fit
@@ -408,6 +408,10 @@ then possibly one whole GPU node for about 1 h (gen0039_g).
 
 Not in this plan: the run's main-grid Becke weights (20 s), file work on node-local storage,
 the start-up of the first wave.
+
+Answers (2027-01-01): [Q1] CHELPG charges at roundoff level against the numba route are
+accepted under G-D2, no ENGINE_VERSION entry; [Q2] the work is on `perf/gpu-esp`, stacked on
+`perf/gpu-pilot`.
 
 ## Results
 
