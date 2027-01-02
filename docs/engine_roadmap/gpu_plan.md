@@ -534,6 +534,59 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
 
+G5, E5: quarter node with the ESP kernel (2027-01-01, NERSC job 64348920, gen0039_g shared
+QOS, 16 workers x 1 thread and one A100-SXM4-40GB through MPS, node nid003709, code at
+5853307, the 110 jobs of S2, full_set 1, 47 min with the kernel benchmark; records
+`64348920.g5q.jobs.json`, `64348920.g5q.gpu.log`, `64348920.g5q.gpu_apps.log`,
+`64348920.g5q_vs_g4q2.txt`, `64348920.esp_bench.txt` in
+`data/engine_test_2026-12/gpu_pilot/`). "Before" is the S2 rerun (job 64235154, code at
+6af7cd4, node nid002232, 2026-12-30):
+
+- The chelpg gate is met: 65.3 -> 3.7 s per job (ESP 3.1 s with the pair build, at most
+  11.2 s; fit 0.5 s; points 0.2 s). The job gains less than the step: 269.9 -> 250.3 s.
+
+  | | before | now |
+  |---|---|---|
+  | jobs per hour, whole run / steady state | 175.6 / 230.3 | 175.9 / 259.8 |
+  | s per job, mean / median / p90 | 269.9 / 224.7 / 476.9 | 250.3 / 217.3 / 395.1 |
+  | job seconds, 110 jobs | 29,688 s | 27,537 s |
+  | first job starts after | 183 s | 353 s |
+  | jobs with an out-of-memory fallback | 2 | 6 |
+  | GPU utilisation, steady state | 61.5% | 65.7% |
+  | device memory in use, mean / samples at 38 GB or more | 21.1 GB / 3 of 146 | 22.2 GB / 5 of 145 |
+  | device memory per worker process, mean / largest | 1.49 / 5.46 GB | 1.78 / 5.03 GB |
+
+- Where the other 42 s went, the 102 jobs with no fallback in either run, mean s per job
+  before -> now: chelpg 60.8 -> 3.6; QTAIM engine 45.7 -> 53.3, surface engine 27.9 -> 33.8,
+  derivative pass 23.2 -> 28.1, MBIS charge fit 10.1 -> 12.2, fuzzy_bond 12.7 -> 14.8 (the
+  steps that use the device, 17-21% slower); outside the timed steps 14.8 -> 24.1, convert
+  10.2 -> 11.8, ORCA parse 7.8 -> 8.9 (file work); Becke 17.7 -> 17.7, IBSI 8.9 -> 8.7,
+  Hirshfeld 3.8 -> 3.8 (host only, unchanged). The cause is not established. [I] Either the
+  node and day (this run's start-up to the first job also took 170 s longer, and the S2 pair
+  of 2026-12-29 and 2026-12-30 differed the same way in the same steps), or the workers
+  sharing the card: with chelpg gone a worker spends a larger part of a job in device steps.
+  A control with the old code on the same node would separate them.
+- Device memory: a worker holds more on average because its low-memory phase (chelpg, 24% of
+  a job before) is gone, not because the kernel holds much (torch's pool 82 MiB at most in
+  the benchmark below). The fallbacks: 5 `density_derivatives` in the QTAIM engine and 1
+  `orbital_values` in the charge engine; 3 in the first wave, 2 in the second (the workers
+  are still in step: the 17th job starts 706 s into the run, and two jobs that start at 709
+  and 710 s fall back), 1 later.
+- Values against the S2 rerun's tree (`compare_trees.py`, `perjob_diff.py`): CHELPG charges
+  differ in every job, median 2.1e-12 e, at most 8.6e-12 e (fit condition numbers up to
+  6.2e6); every other charge, fuzzy and bond value is identical (one fuzzy_bond value at
+  4.4e-16), QTAIM at 1.0e-10 abs in one key. The device route's MBIS repeats bit for bit
+  between the two runs.
+- Against the CPU node on the same 110 jobs (1,505.8 s per job): a worker is 6.0x a CPU-node
+  worker (5.6x before). [I] Node against node, 4 x the quarter node: steady state 1,039
+  against 303.5 jobs per hour = 3.4x (3.0x before); by job seconds 3.0x (2.8x before).
+- The repo kernel on the A100 (12-job ladder, after the throughput run, no MPS): host 598.3 s,
+  device 6.51 s, 92 cores replaced (41-114 by job; 23.7 with the prototype). By order: 0-2
+  86, 3-6 133 (11 with the closed form), 7-10 23 (the closed form, 7% of the device time).
+  Largest difference from the host 2.5e-15 of the largest ESP; repeats bit for bit; first
+  call 1.0 s (the kernel came from the disk cache); memory as the prototype (torch's pool at
+  most 82 MiB, process 576-706 MiB).
+
 G5, E1-E4: the ESP kernel (2027-01-01; NERSC job 64346873, gen0039_g shared QOS, one
 A100-SXM4-40GB, code at 6af7cd4 with the scratch prototype, 26 min; local checks on the
 workstation, A5000 for correctness only; records `64346873.esp_proto.txt`,
