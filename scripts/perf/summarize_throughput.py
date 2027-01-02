@@ -94,8 +94,9 @@ def gpu_process_stats(path, lo, hi):
 def job_stats(folders):
     """Mean seconds per job of every timings.json entry (those of 1 s or more), and the jobs
     in which a device call of an engine fell back to the numba route (provenance.json,
-    engines.<engine>.device.out_of_memory). The results sit in the job folder or, after
-    --move_results, in its generator/ folder."""
+    engines.<engine>.device.out_of_memory; the QTAIM engine's record is in qtaim.json,
+    _meta.qtaim_engine.device). The results sit in the job folder or, after --move_results,
+    in its generator/ folder."""
     sums, n, fell_back, calls = {}, 0, 0, {}
     for dp in folders:
         for base in (os.path.join(dp, "generator"), dp):
@@ -110,13 +111,20 @@ def job_stats(folders):
         for k, v in timings.items():
             if isinstance(v, (int, float)):
                 sums[k] = sums.get(k, 0.0) + v
+        devices = []
         try:
             with open(os.path.join(base, "provenance.json")) as f:
                 engines = json.load(f).get("engines") or {}
+            devices += [e.get("device") for e in engines.values() if isinstance(e, dict)]
         except (OSError, ValueError, AttributeError):
-            continue
-        names = {c for e in engines.values() if isinstance(e, dict)
-                 for c in (e.get("device") or {}).get("out_of_memory") or []}
+            pass
+        try:
+            with open(os.path.join(base, "qtaim.json")) as f:
+                meta = json.load(f).get("_meta") or {}
+            devices.append((meta.get("qtaim_engine") or {}).get("device"))
+        except (OSError, ValueError, AttributeError):
+            pass
+        names = {c for d in devices for c in (d or {}).get("out_of_memory") or []}
         fell_back += bool(names)
         for c in names:
             calls[c] = calls.get(c, 0) + 1
