@@ -40,6 +40,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G-D7 | Near-tied MBIS fixed points (2026-12-29) | Accepted as is. A default fit with two fixed points whose objectives differ by less than `MBIS_TIE_REL` can land on either, by machine as well as by route (PuNO5Cl3 spin 1 TPSS: 3.1e-4 e on Pu, numba on the NERSC EPYC against numba on the workstation and the device route). No change to the selection rule. 2026-12-29: the same holds for the fuzzy refit (NpN6O18 spin 2 WB97M-V TZVPP, mbis_fuzzy_density 9.4e-6 e), where the two fixed points come from a jump of the map at the `MBIS_DENCUT` cutoff (G3c results) |
 | G-D8 | torch CPU device (2026-12-29) | Runs on one torch thread (`gpu_kernels._primitive_blocks`): its last digits depend on the thread count, which made a child process and an in-process run differ at 1e-16 |
 | G-D9 | Order after G3b (2026-12-29) | The host remainder of the MBIS step (step G3c) before the fused primitive build: the cap 0.5 / (1 - f) binds, not the device term |
+| G-D10 | MBIS check guess with a roundoff-sensitive end point (2027-01-01) | Accepted as is. A check guess that needs thousands of cycles can end at a different point on each machine and route, and the selection then differs when one of those end points has the largest objective (PuN3O11 spin 1 TPSSH X2C-SVP, sigma_x1.5 guess: selected on the NERSC EPYC with numba, Pu 2.362 e; left out or lower on the A100, and on the workstation with numba, torch on the CPU and the A5000, Pu 2.026 e; S3 results). Not a property of the device route: numba differs between the two machines. No change to the selection rule |
 
 ## Steps
 
@@ -461,6 +462,89 @@ code at 55c50f5, 24 min; records in `data/engine_test_2026-12/gpu_pilot/nersc_64
   fused CUDA kernel (one pass: exp, share and the partial sums per pair) is the way to an E_m of
   50 or more; the same holds for the primitive build, half of the derivative pass. Both need a
   way to write CUDA kernels (a new dependency), which is the next decision.
+
+G4, S3: the gate (2026-12-30, NERSC job 64240119, gen0039_g regular QOS, one whole GPU node
+nid001845, 64 workers x 1 thread on 64 physical cores and 4 A100-SXM4-40GB through MPS, code
+at 6af7cd4, openac 440, full_set 1, 53 min; against the CPU node of job 64168426, 128 x 1,
+numba route, code at 255a62e; records `64240119.s3.jobs.json`, `64240119.s3.gpu.log`,
+`64240119.s3.gpu_apps.log`, `64240119.s3_vs_cpu.txt`, `analyze_s3.py`, `perjob_diff.py`,
+`flip_PuN3O11/` in `data/engine_test_2026-12/gpu_pilot/`):
+
+- Go: the GPU node is 2.6x to 3.0x the CPU node in jobs per node-hour on every measure (gate
+  2x). 440 of 440 folders on both.
+
+  | | GPU node | CPU node | ratio |
+  |---|---|---|---|
+  | run wall | 2,788 s | 7,673 s | |
+  | jobs per hour, steady state | 911.5 | 303.5 | 3.00 |
+  | jobs per hour, whole run | 568.1 | 206.5 | 2.75 |
+  | s per job, mean / median / p90 | 292.4 / 190.9 / 587.7 | 1,489.6 / 1,288.3 / 2,968.9 | |
+  | jobs per hour from the job seconds (workers x 3600 / mean s) | 788 | 309 | 2.55 |
+  | the same for the 264 jobs outside both first waves (241.3 / 1,366.9 s) | 955 | 337 | 2.83 |
+  | largest worker RSS / node RSS | 3.72 / 92.6 GB | 2.09 / 99.6 GB | |
+
+  A GPU-route worker is 5.1x a CPU-node worker by job seconds (5.7x outside the first waves).
+- The first job of each worker is what separates the measures. The 64 first-wave jobs take
+  599.6 s on average against 240.1 s for the other 376, and are 30% of the run's job seconds.
+  17 of them also ran in the S2 rerun outside its first wave: 619.0 s here against 252.5 s
+  there (convert 101.1 against 7.1 s, QTAIM engine 216.2 against 35.7 s, time outside the
+  timed steps 85.1 against 14.7 s, charge engine 179.3 against 157.6 s). The CPU node has the
+  same effect, smaller against its job length (first wave 1,737 s, others 1,388 s; convert
+  183.8 against 7.9 s). [I] Start-up work of 64 processes at once on the shared file system
+  (imports, compiled-kernel caches, CUDA context and kernels); it was not split further. It
+  is paid once per worker, so a longer run moves towards the steady figures.
+- Mean s per job, GPU node / CPU node, all 440: charge engine 147.6 / 1,212.3 (chelpg
+  56.7 / 56.9, derivative pass 21.1 / 570.2, Becke 20.2 / 21.3, fuzzy_bond 14.2 / 42.7, MBIS
+  charge fit 11.2 / 490.8, IBSI 8.1 / 8.6, MBIS fuzzy refit 6.4 / 11.3, Fukui 4.1 / 4.8,
+  Hirshfeld 3.6 / 3.9), QTAIM engine 57.2 / 121.1, outside the timed steps 37.2 / 40.8,
+  surface engine 26.1 / 52.8, convert 20.8 / 59.0, ORCA parse 3.5 / 3.6. Outside the first
+  wave a GPU-node job is 240 s, of which chelpg, Becke, IBSI and Hirshfeld (host only) are
+  about 90 s: the node is core-bound (GPU utilisation 60.2% in the steady state).
+- Whole node against quarter node, the 77 jobs of the S2 rerun outside both first waves:
+  266.3 against 240.9 s. The host steps are 9-12% slower with all 64 cores busy (chelpg 70.7
+  against 65.0 s, Becke 19.1 against 17.0 s), the time outside the timed steps doubles (29.8
+  against 14.4 s), the device steps do not change (derivative pass 23.4 against 22.7 s, MBIS
+  charge fit 8.0 against 7.9 s, QTAIM engine 36.7 against 34.7 s). Four A100s serve 64
+  workers as one serves 16.
+- Device memory: 15.5-17.0 GB in use per card on average, peak 38.83 GB, 4 of 696 samples at
+  38 GB or more; a worker process holds 1.42 GB on average, 5.54 GB at most. 4 of 440 jobs
+  have one out-of-memory fallback each, all `density_derivatives`: 3 in the first wave (2 in
+  the QTAIM engine, 1 in the charge engine) and 1 later (QTAIM engine, 2,135 s into the run).
+  `summarize_throughput.py` counted 1: it read the charge and surface engines' records only
+  (provenance.json), not the QTAIM engine's (qtaim.json). Fixed: it now gives 4 on this tree
+  and 2 on the S2 rerun's, as the per-job records do.
+- Values against the CPU tree (`compare_trees.py`, and per job `perjob_diff.py`), 440 jobs:
+  - MBIS charges: 304 jobs within 1e-12 e, 102 within 1e-10 e, 27 within 1e-8 e, 6 between
+    1e-8 and 3.7e-7 e, and 1 at 0.336 e (below). [I] The six are at the convergence floor
+    (P1b); they were not adjudicated at a tighter tolerance. The G-D7 job (PuNO5Cl3 spin 1
+    TPSS) lands on the same fixed point in both trees here.
+  - MBIS fuzzy refit: 438 jobs within 1e-10, the G-D7 refit job (NpN6O18 spin 2 WB97M-V
+    TZVPP) at 9.4e-6 (spin 5.0e-8) as before, and the job below at 0.326.
+  - Everything else at roundoff: Hirshfeld, ADCH and CM5 4.8e-12 e, Becke 3.6e-12 e, VDD
+    7.3e-13 e, CHELPG identical, fuzzy_bond 2.2e-15, IBSI 3.0e-15, QTAIM 1.0e-10 abs, ELF
+    fuzzy integrals 9.1e-13.
+  - MBIS selection: 1 difference in 440 (424 default, 15 sigma_x1.5, 1 sigma_x0.6 on the GPU
+    node). The total cycle count differs in 369 jobs (476,292 against 477,675 in all), and
+    the record of a guess that was not selected differs in up to 50 jobs (stop rule 50,
+    converged 35, degenerate 29). In 3 more jobs the number of distinct fixed points found
+    differs (1 against 2) with the same selected fit and charges.
+- The one selection difference, PuN3O11 spin 1 TPSSH X2C-SVP (15 atoms): Pu 2.026 e on the
+  GPU node, 2.362 e on the CPU node; the other charge schemes of the job agree within
+  3.1e-13 e. The default and sigma_x0.6 guesses reach objective 328.83290227 on every run.
+  The sigma_x1.5 guess does not end at the same point twice (the selection keeps the largest
+  objective among converged, non-degenerate fits):
+
+  | run | sigma_x1.5 guess | its objective | charge-fit cycles, three guesses | selected |
+  |---|---|---|---|---|
+  | NERSC CPU node, numba | converged | 328.8848 | 288 | sigma_x1.5 |
+  | NERSC GPU node, A100 | not converged, degenerate | 328.7543 | 1,129 | default |
+  | workstation, numba | not converged | 328.7487 | 1,123 | default |
+  | workstation, torch on the CPU | converged | 328.7543 | 3,631 | default |
+  | workstation, A5000 | converged | 328.7543 | 3,629 | default |
+
+  The numba route differs between the two machines, so this is not the device route. Accepted
+  as G-D10 (2027-01-01). [I] The end point of that guess is sensitive to roundoff over its
+  long path; why was not looked into.
 
 G4, S2 again with M1-M3 (2026-12-30, NERSC job 64235154, gen0039_g shared QOS, 16 workers x
 1 thread on 16 physical cores and one A100-SXM4-40GB through MPS, node nid002232, code at
