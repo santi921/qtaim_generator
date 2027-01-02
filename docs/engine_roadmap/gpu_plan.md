@@ -53,6 +53,7 @@ the post-phase-2b table of perf_plan.md (full_set 1, 1 thread per job):
 | G3c | Host remainder of the MBIS step on the device route: layout build, objective, Jacobian, then by measurement the pair list and the Becke weights; plan below | local (simulator, idle A5000 for correctness), then NERSC | MBIS step on the 121-job set at 380 s or less (504 s now); 0 selection flips, charges within P1b |
 | G3d | Fused primitive build: the primitive values and derivatives of a block in one numba-cuda kernel instead of about 60 torch operations; plan below | local (simulator, idle A5000 for correctness), then NERSC | elf pass at 55 cores or more per A100 on the 12-job ladder (41.5 now); values within the current tolerances |
 | G4 | One GPU node (64 workers sharing 4 A100 through MPS) against one CPU node at 128 x 1, openac 440, full_set 1 | NERSC | go at 2x or more jobs per node-hour, no-go below 1x; in between the host-side profile decides |
+| G5 | ESP kernel on the device (CHELPG's fit points): one numba-cuda kernel for `esp._esp_e_blocked`; plan below | local (simulator, idle A5000 for correctness), then NERSC | chelpg step at 10 s or less per job on the 110-job set (65 s now); CHELPG charges at roundoff level against the numba route; no new device-memory fallbacks |
 
 ## Design
 
@@ -341,6 +342,72 @@ and the run's job seconds against the 39,241 s estimate. S3 after that.
 
 Not in this plan: the fused primitive build (F2), which halves the derivative pass's peak
 (0.34 / 0.69 GB against 0.72 / 1.23 GB) and stays a G4 outcome.
+
+## ESP kernel on the device: plan (G5, proposed 2027-01-01)
+
+Why: after G4 the GPU node is core-bound (GPU utilisation 60%). A job outside the first wave
+takes 240 s there, 57 s of it in chelpg, and 99% of chelpg is the electronic ESP at the fit
+points (`esp.electrostatic_potential` -> `_esp_e_blocked`; the fit itself is 0.015 of 1.9 s
+in a 15-atom job). With chelpg off the cores a job is about 183 s: [I] 955 -> about 1,260
+jobs per hour for the node, if nothing else changes.
+
+What the kernel is (core/esp.py): `esp_pairs` builds, once per job on the host, the screened
+pairs of primitive groups (exponent sum, centre, prefactor, highest Hermite order N = 0-10,
+density-weighted Hermite coefficients D). `_esp_e_blocked` then sums, per point, over every
+pair: the Boys function F_0..F_N (asymptotic form where T is large, else an 8-term Taylor
+expansion from a table and downward recursion), and the contraction of D with the Hermite
+Coulomb integrals (written out for N <= 2, generated straight-line code for N = 3-6,
+`core/esp_contract.py`, the recursion for N = 7-10). Each point's sum runs over the pairs in
+list order, whatever the blocking.
+
+Grounding (workstation, 1 thread, scratch `esp/ground.py`):
+
+| job | CHELPG points | pairs | host s | ns per pair-point | pairs of order 7-10: % of pairs / of host time | pair-points on the asymptotic branch |
+|---|---|---|---|---|---|---|
+| PuN3O11 SVP, 15 atoms | 11,420 | 21,186 | 0.9 | 3.6 | 0.4 / 12 | 95.1% |
+| NpN6O18 TZVPP, 25 atoms | 15,216 | 81,841 | 4.2 | 3.4 | 0.3 / 7 | 96.0% |
+| NpSi6C33H63 TZVP, 103 atoms | 44,233 | 369,033 | 44.1 | 2.7 | 0.1 / 3 | 96.5% |
+
+Orders 3-6 hold 42-54% of the host time, orders 0-2 34-56%.
+
+Prototype (scratch `esp_proto.py`, done 2027-01-01 on the idle A5000, correctness only):
+one thread per point, the pairs in list order inside the thread, so a point's sum has the
+host's order and a run repeats bit for bit. The Boys function and orders 0-2 are the host's
+arithmetic. Orders 3-10 use the closed form of the recursion,
+R^0_tuv = sum_ijk a(t,i) a(u,j) a(v,k) X^(t-2i) Y^(u-2j) Z^(v-2k) G_(t+u+v-i-j-k) with
+G_m = (-2p)^m F_m and a(t,i) = t! / (2^i i! (t-2i)!), whose per-thread state is three small
+tables (the recursion needs 1,001 values per thread at order 10).
+
+| job | largest difference from the host, relative to the largest ESP | repeat | CHELPG charges, device ESP against host ESP | fit condition number | torch pool / process |
+|---|---|---|---|---|---|
+| 15 atoms | 7.0e-16 | identical | 1.4e-12 e | 3.5e5 | 4 / 288 MiB |
+| 25 atoms | 6.1e-16 | identical | 3.5e-12 e | 5.9e5 | 13 / 290 MiB |
+| 103 atoms | 8.8e-16 | identical | 2.0e-11 e | 4.9e6 | 45 / 312 MiB |
+
+On the A5000 the kernel already replaces 4.3, 5.7 and 6.2 cores; orders 3-6 are its slow part
+there (3-6 cores against 6-13 for the other orders, 61-72% of the device time). The A5000 is
+not a timing reference (G-D4).
+
+| item | what |
+|---|---|
+| E1 | The prototype on an A100: the 12-job ladder, cores replaced per job and by Hermite order, device memory, threads per block |
+| E2 | Only if orders 3-6 bind on the A100: their contraction as generated straight-line device functions (`scripts/gen_esp_contract.py` gains a scalar target next to the host one); the closed form stays for orders 7-10 |
+| E3 | `core/gpu_esp.py`: the kernel and `esp_e_points(pts, pairs, device)`, points in chunks. `esp.electrostatic_potential` gains a `device` argument and sends the exact-Boys sum through `gpu_kernels.on_device` (out of device memory: the numba route, as for the other calls); `chelpg.chelpg` passes `gpu_device(len(pts))`. The QTAIM engine's ESP at critical points and the level-2 surface ESP do not pass it and stay on the host. `gpu_step_done()` after chelpg |
+| E4 | `tests/test_gpu_esp.py`: the kernel under the simulator against `_esp_e_blocked` on the fixtures and on a pair set that reaches every order up to 10, the closed form against the recursion, the dispatch and the fallback; the same on a GPU with `QTAIM_GEN_TEST_DEVICE=cuda` |
+| E5 | Validation: the numba route byte-identical to trunk; tests on the A5000; then one quarter-node run on the 110 jobs of S2 (chelpg seconds, CHELPG charges against the numba-route tree, device memory per worker, fallbacks), and the whole node only if that shows the gain |
+
+Value class: CHELPG charges are identical between the GPU and CPU trees today (chelpg is on
+the host in both). With the kernel they differ at roundoff level, amplified by the fit
+(1.4e-12 to 2.0e-11 e above): class P1 under G-D2, no ENGINE_VERSION entry [Q1].
+
+Branch: `perf/gpu-esp`, stacked on `perf/gpu-pilot` (PR open), so the pilot PR stays as
+reviewed [Q2].
+
+Cost: E1 one A100 in the shared QOS for about 20 min; E5 one quarter-node job of about 40 min,
+then possibly one whole GPU node for about 1 h (gen0039_g).
+
+Not in this plan: the run's main-grid Becke weights (20 s), file work on node-local storage,
+the start-up of the first wave.
 
 ## Results
 
