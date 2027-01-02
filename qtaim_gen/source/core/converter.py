@@ -43,6 +43,17 @@ from qtaim_gen.source.utils.lmdbs import (
     DROPPED_QTAIM_FIELDS,
 )
 from qtaim_gen.source.core.parse_orca import ORCA_PARSER_VERSION
+from qtaim_gen.source.utils.atom_vector_labels import (
+    RAW_BECKE_FUZZY_KEY,
+    RAW_BECKE_LEAK_ATOM,
+    RAW_BECKE_LEAK_GLOBAL,
+    RAW_BECKE_NAME,
+    VECTOR_LABEL_NAMES,
+    VECTOR_LABEL_UNITS,
+    atomic_dipole_vectors,
+    attach_vector_labels,
+    checked_raw_becke_charges,
+)
 from qtaim_gen.source.utils.label_order import (
     build_extra_dataset_info,
     resolve_effective_label_names,
@@ -2114,6 +2125,53 @@ class GeneralConverter(Converter):
                 f"in lmdb_locations ({list(available_lmdbs)})"
             )
 
+        # Atomic dipole vectors on atom.vec_labels plus raw net charge / multiplicity on the
+        # global store (utils/atom_vector_labels.py)
+        self.atom_vector_labels = bool(config_dict.get("atom_vector_labels", False))
+        # charge_becke_raw = Z - becke_fuzzy_density is derived from the fuzzy record whenever
+        # keys_data lists it; a fuzzy_filter of [] reads the record without adding fuzzy inputs
+        self._derive_raw_becke = RAW_BECKE_NAME in self.keys_data["atom"]
+        for needed, why in (("charge", self.atom_vector_labels), ("fuzzy", self._derive_raw_becke)):
+            if why and needed not in self.data_inputs:
+                self.close()
+                raise ValueError(
+                    f"{'atom_vector_labels' if needed == 'charge' else RAW_BECKE_NAME} needs "
+                    f"'{needed}' in data_inputs ({self.data_inputs})"
+                )
+        # the Becke population (and its sum) would hand the model a raw Becke target
+        self._raw_becke_is_target = RAW_BECKE_NAME in self.keys_target["atom"]
+        if self._raw_becke_is_target:
+            leaked = [k for k in self.keys_data["atom"] if k == RAW_BECKE_LEAK_ATOM]
+            leaked += [k for k in self.keys_data["global"] if k in RAW_BECKE_LEAK_GLOBAL]
+            if leaked:
+                self.logger.warning(f"{RAW_BECKE_NAME} is a target: dropping the inputs {leaked}")
+            self.keys_data["atom"] = [k for k in self.keys_data["atom"] if k != RAW_BECKE_LEAK_ATOM]
+            self.keys_data["global"] = [k for k in self.keys_data["global"] if k not in RAW_BECKE_LEAK_GLOBAL]
+        if self.restart and self.existing_graph_count > 0:
+            # a restart must not mix graphs with and without the vector labels; an LMDB
+            # without the stamp was built before the option existed, so without them
+            extra = pickle.loads(self._existing_extra_raw) if self._existing_extra_raw is not None else None
+            stored = "vector_label_names" in (extra or {})
+            if stored != self.atom_vector_labels:
+                self.close()
+                raise ValueError(
+                    f"{self.file}: existing graphs were built with atom_vector_labels={stored}, "
+                    f"this run asks for {self.atom_vector_labels}; rebuild with restart=False"
+                )
+            # nor graphs that still carry the inputs this version drops for a raw Becke target
+            if self._raw_becke_is_target:
+                with self.db.begin(write=False) as txn:
+                    names_raw = txn.get(b"feature_names")
+                names = pickle.loads(names_raw) if names_raw is not None else {}
+                stale = [k for k in names.get("atom", []) if k == RAW_BECKE_LEAK_ATOM]
+                stale += [k for k in names.get("global", []) if k in RAW_BECKE_LEAK_GLOBAL]
+                if stale:
+                    self.close()
+                    raise ValueError(
+                        f"{self.file}: existing graphs have the inputs {stale}, which leak the "
+                        f"{RAW_BECKE_NAME} target and are no longer built; rebuild with restart=False"
+                    )
+
     @staticmethod
     def _is_closed_shell_spin_feature(feat_key: str) -> bool:
         """True for spin-only descriptors that are physically 0.0 on RKS singlets (spin == 1)."""
@@ -2149,6 +2207,32 @@ class GeneralConverter(Converter):
             for fk in self.keys_data.get("global", ()):
                 if self._is_closed_shell_spin_feature(fk):
                     global_feats.setdefault(fk, 0.0)
+
+    def _parse_fuzzy(self, dict_fuzzy: dict, n_atoms: int):
+        """parse_fuzzy_data with this converter's filter, minus the inputs that leak a raw Becke target."""
+        if self._raw_becke_is_target:
+            # the population is the target in disguise: the parser never sees it, so it
+            # neither becomes an input nor fails the record on an unreadable value
+            dict_fuzzy = {k: v for k, v in dict_fuzzy.items() if k != RAW_BECKE_FUZZY_KEY}
+        atom_feats_fuzzy, global_fuzzy_feats = parse_fuzzy_data(
+            dict_fuzzy, n_atoms, self.fuzzy_filter, fill_missing=self._scheme_fill
+        )
+        if self._raw_becke_is_target:
+            for feats in atom_feats_fuzzy.values():
+                feats.pop(RAW_BECKE_LEAK_ATOM, None)
+            for key in (*RAW_BECKE_LEAK_GLOBAL, "missing_fuzzy_" + RAW_BECKE_FUZZY_KEY):
+                global_fuzzy_feats.pop(key, None)
+        return atom_feats_fuzzy, global_fuzzy_feats
+
+    def _extra_dataset_info_bytes(self) -> bytes:
+        info = build_extra_dataset_info(self.keys_target, self._existing_extra_raw)
+        # carried-over metadata must describe this build, not an earlier one
+        for key in ("vector_label_names", "vector_label_units", "vector_label_scale"):
+            info.pop(key, None)
+        if self.atom_vector_labels:
+            info["vector_label_names"] = {"atom": list(VECTOR_LABEL_NAMES)}
+            info["vector_label_units"] = VECTOR_LABEL_UNITS
+        return pickle.dumps(info, protocol=-1)
 
     def _build_graph_for_key(
         self,
@@ -2192,6 +2276,9 @@ class GeneralConverter(Converter):
             logging.error(f"Error parsing structure for key {key_str}: {e}")
             failures["structure"].append(key_str)
             return (key_str, None, failures)
+
+        dict_charge_raw = None
+        dict_fuzzy_raw = None
 
         # Charge data
         if "charge" in self.data_inputs:
@@ -2244,9 +2331,18 @@ class GeneralConverter(Converter):
             try:
                 dict_fuzzy_raw = self.__getitem__(self._data_input_to_lmdb_key["fuzzy"], key)
                 if dict_fuzzy_raw is not None:
-                    atom_feats_fuzzy, global_fuzzy_feats = parse_fuzzy_data(
-                        dict_fuzzy_raw, global_feats["n_atoms"], self.fuzzy_filter, fill_missing=self._scheme_fill
-                    )
+                    if self._derive_raw_becke:
+                        q_raw, _, status, _ = checked_raw_becke_charges(
+                            dict_fuzzy_raw, global_feats["n_atoms"], global_feats["charge"]
+                        )
+                        if status != "ok":
+                            # unusable Becke populations count as missing fuzzy data
+                            failures["fuzzy_full"].append(key_str)
+                            if self.missing_data_strategy == "skip":
+                                return (key_str, None, failures)
+                        for atom_idx, q in enumerate(q_raw):
+                            atom_feats[atom_idx][RAW_BECKE_NAME] = float(q)
+                    atom_feats_fuzzy, global_fuzzy_feats = self._parse_fuzzy(dict_fuzzy_raw, global_feats["n_atoms"])
                     global_feats.update(global_fuzzy_feats)
                     for atom_idx, fuzzy_feats in atom_feats_fuzzy.items():
                         if atom_idx in atom_feats:
@@ -2420,6 +2516,14 @@ class GeneralConverter(Converter):
                 exclude_locs=index_dict["exclude_locs"],
             )
 
+            if self.atom_vector_labels:
+                attach_vector_labels(
+                    graph,
+                    atomic_dipole_vectors(dict_charge_raw, global_feats["n_atoms"]),
+                    global_feats["charge"],
+                    global_feats["spin"],
+                )
+
             return (key_str, graph, failures)
         except Exception as e:
             self.logger.error(f"Error building graph for key {key_str}: {e}", exc_info=True)
@@ -2545,10 +2649,16 @@ class GeneralConverter(Converter):
                 if "fuzzy" in self.data_inputs:
                     dict_fuzzy_raw = self.__getitem__(self._data_input_to_lmdb_key["fuzzy"], key)
                     if dict_fuzzy_raw is not None:
-                        atom_feats_fuzzy, global_fuzzy_feats = parse_fuzzy_data(
-                            dict_fuzzy_raw, global_feats["n_atoms"], self.fuzzy_filter,
-                            fill_missing=self._scheme_fill,
-                        )
+                        # a record the build will skip for its Becke populations is no probe
+                        if (
+                            self._derive_raw_becke
+                            and self.missing_data_strategy == "skip"
+                            and checked_raw_becke_charges(
+                                dict_fuzzy_raw, global_feats["n_atoms"], global_feats["charge"]
+                            )[2] != "ok"
+                        ):
+                            continue
+                        atom_feats_fuzzy, global_fuzzy_feats = self._parse_fuzzy(dict_fuzzy_raw, global_feats["n_atoms"])
                         for feat_key in atom_feats_fuzzy.get(0, {}).keys():
                             if feat_key not in self.keys_data["atom"]:
                                 self.keys_data["atom"].append(feat_key)
@@ -2649,10 +2759,7 @@ class GeneralConverter(Converter):
                                 if "fuzzy" in self.data_inputs:
                                     rf = self.__getitem__(self._data_input_to_lmdb_key["fuzzy"], rem_key)
                                     if rf is not None:
-                                        afz, gfz = parse_fuzzy_data(
-                                            rf, len(rem_struct["molecule_graph"]), self.fuzzy_filter,
-                                            fill_missing=self._scheme_fill,
-                                        )
+                                        afz, gfz = self._parse_fuzzy(rf, len(rem_struct["molecule_graph"]))
                                         for fk in afz.get(0, {}).keys():
                                             if fk not in self.keys_data["atom"]:
                                                 self.keys_data["atom"].append(fk)
