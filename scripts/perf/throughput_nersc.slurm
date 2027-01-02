@@ -8,7 +8,10 @@
 #
 # Mixes (array index): 0 = 128 x 1, 1 = 64 x 2, 2 = 32 x 4, 3 = 256 x 1 (both hardware threads of
 # every core; 2 GB per job). Optional: N (lines, default 384), FULL_SET (default 0), SRC, WORK,
-# ORCA_2MKL, MULTIWFN, FLAGS (extra runner flags).
+# ORCA_2MKL, MULTIWFN, FLAGS (extra runner flags), PIN=1 (restrict the runner to the first
+# hardware thread of every core: without it parsl's blocks of two logical CPUs and the OpenMP
+# binding to a block's first CPU put the 128 x 1 workers two to a core on half of the cores,
+# docs/engine_roadmap/gpu_plan.md, G4).
 #SBATCH -A m3278
 #SBATCH -C cpu
 #SBATCH -q regular
@@ -39,7 +42,21 @@ TREE=$WORK/${TAG:-tput}_${N_PAR}x${THREADS}
 mkdir -p $TREE logs
 SLICE=$TREE/jobs.txt
 head -n $N $LIST > $SLICE
-echo "branch: $(git -C $CODE rev-parse --abbrev-ref HEAD) $(git -C $CODE rev-parse --short HEAD); mix ${N_PAR}x${THREADS}; $(wc -l < $SLICE) jobs"
+PIN_CMD=""
+if [ "${PIN:-0}" = 1 ]; then
+  CORES=$(python - <<'EOF'
+import os
+first = {}
+for c in sorted(os.sched_getaffinity(0)):
+    with open(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list") as f:
+        first.setdefault(f.read().strip(), c)
+print(",".join(str(c) for c in sorted(first.values())))
+EOF
+)
+  PIN_CMD="taskset -c $CORES"
+  echo "pinned to $(echo $CORES | tr ',' '\n' | wc -l) cores: $CORES"
+fi
+echo "branch: $(git -C $CODE rev-parse --abbrev-ref HEAD 2>/dev/null) $(git -C $CODE rev-parse --short HEAD 2>/dev/null); mix ${N_PAR}x${THREADS}; $(wc -l < $SLICE) jobs; pin ${PIN:-0}"
 python -c "import numba; print('numba', numba.__version__, 'USING_SVML', numba.config.USING_SVML)"
 
 # RSS of every process of this user every 15 s (epoch pid ppid kB command), for peak memory per
@@ -47,7 +64,7 @@ python -c "import numba; print('numba', numba.__version__, 'USING_SVML', numba.c
 ( while true; do ps -u $USER -o pid=,ppid=,rss=,comm= | awk -v t=$(date +%s) '{print t, $1, $2, $3, $4}'; sleep 15; done ) >> $TREE/rss.log &
 SAMPLER=$!
 START=$(date +%s.%N)
-python -m qtaim_gen.source.scripts.full_runner_parsl_alcf \
+$PIN_CMD python -m qtaim_gen.source.scripts.full_runner_parsl_alcf \
   --num_folders $N --orca_2mkl_cmd $ORCA_2MKL --multiwfn_cmd $MULTIWFN \
   --clean --patch_timings --full_set ${FULL_SET:-0} \
   --n_threads $(( N_PAR * THREADS )) --n_threads_per_job $THREADS \

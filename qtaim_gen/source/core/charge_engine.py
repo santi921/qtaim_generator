@@ -288,6 +288,40 @@ def _morton_order(pts, cell=1.0):
     return np.argsort(_morton_key(q), kind="stable")
 
 
+GPU_MIN_POINTS = 2048  # calls on fewer points stay on the numba route (per-call device overhead)
+
+
+def gpu_device(npts):
+    """The torch device orbital_values and density_derivatives use for a call on npts points
+    (core/gpu_kernels.py, roundoff-level against the numba route), None for the numba route:
+    the environment variable QTAIM_GEN_DEVICE (e.g. cuda), which the runner sets per worker
+    (--device). A device call that runs out of device memory falls back to the numba route
+    (gpu_kernels.on_device)."""
+    device = os.environ.get("QTAIM_GEN_DEVICE")
+    return device if device and npts >= GPU_MIN_POINTS else None
+
+
+def gpu_meta():
+    """{"device": ...} for an engine's metadata when its large calls ran on a torch device,
+    {} on the numba route (which keeps the metadata it always had)."""
+    device = gpu_device(GPU_MIN_POINTS)
+    if not device:
+        return {}
+    from qtaim_gen.source.core import gpu_kernels
+
+    return {"device": gpu_kernels.device_info(device)}
+
+
+def gpu_step_done():
+    """On the device route, give the device memory of the step that just ended back
+    (gpu_kernels.end_step): the workers sharing a GPU would otherwise each hold it through
+    the host steps that follow. Nothing on the numba route."""
+    if gpu_device(GPU_MIN_POINTS):
+        from qtaim_gen.source.core import gpu_kernels
+
+        gpu_kernels.end_step()
+
+
 def orbital_values(pts, coords, basis, block=512, cts=()):
     """Occupied MO values at every point. Points are taken in spatially compact
     blocks; per block only primitive groups whose exp-cutoff sphere reaches the
@@ -299,6 +333,13 @@ def orbital_values(pts, coords, basis, block=512, cts=()):
     order, e.g. another orbital set of the same wavefunction), multiplied with the same
     primitive values; then the return value is [values, values for each of cts]."""
     pts = np.asarray(pts, dtype=float)
+    device = gpu_device(len(pts))
+    if device:
+        from qtaim_gen.source.core import gpu_kernels
+
+        out = gpu_kernels.on_device(gpu_kernels.orbital_values, pts, coords, basis, cts, device)
+        if out is not None:
+            return out
     ct = basis["ct"]
     out = np.empty((len(pts), ct.shape[1]))
     extra = [np.empty((len(pts), c.shape[1])) for c in cts]
@@ -461,13 +502,37 @@ def density(pts, coords, basis, wfx, phi2=None):
     """rho (MOs + EDF core) and spin density (fdens / fspindens); phi2, the squared
     occupied MO values at pts, when the caller has them already."""
     if phi2 is None:
-        phi2 = orbital_values(pts, coords, basis) ** 2
+        return density_pass(pts, coords, basis, wfx)[:2]
     rho_a = phi2 @ basis["occ_a"]
     rho_b = phi2 @ basis["occ_b"]
     rho = rho_a + rho_b
     if len(wfx["edf_center"]):
         rho += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
     return rho, rho_a - rho_b
+
+
+def density_pass(pts, coords, basis, wfx, cols=None, cts=()):
+    """One evaluation of the occupied MOs for density() and what else a grid pass takes from
+    it: returns (rho, spin, the squared values of the occupied MOs in cols or None, the values
+    of the cts orbitals as orbital_values gives them, a list). On a torch device (gpu_device)
+    the products with the occupations are taken there, so the points x MOs values never come
+    to the host."""
+    device = gpu_device(len(pts))
+    if device:
+        from qtaim_gen.source.core import gpu_kernels
+
+        out = gpu_kernels.on_device(gpu_kernels.orbital_products, pts, coords, basis,
+                                    (basis["occ_a"], basis["occ_b"]), cols, cts, device)
+        if out is not None:
+            (rho_a, rho_b), phi2, extra = out
+            rho = rho_a + rho_b
+            if len(wfx["edf_center"]):
+                rho += _edf(pts, coords, wfx["edf_center"], wfx["edf_exp"], wfx["edf_coef"])
+            return rho, rho_a - rho_b, phi2, extra
+    res = orbital_values(pts, coords, basis, cts=cts)
+    phi2 = (res[0] if cts else res) ** 2
+    rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
+    return rho, spin, None if cols is None else phi2[:, cols], res[1:] if cts else []
 
 
 BECKE_FIRST = 5  # nearest atoms whose factors _becke multiplies in for every atom at once
@@ -549,6 +614,19 @@ def _becke(pts, atcoords, rinv, aij, tol):
         for j in range(nat):
             w[ip, j] /= ptot
     return w
+
+
+def becke_column(pts, coords, rinv, aij, b):
+    """Atom b's normalized Becke weight at every point: column b of _becke; on a CUDA device
+    (core/gpu_mbis.py) it agrees with that within the BECKE_TOL cut."""
+    device = gpu_device(len(pts))
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
+
+        out = gpu_kernels.on_device(gpu_mbis.becke_column, pts, coords, rinv, aij, BECKE_TOL, b, device)
+        if out is not None:
+            return out
+    return _becke(pts, coords, rinv, aij, BECKE_TOL)[:, b]
 
 
 @njit(parallel=True, cache=True)
@@ -784,6 +862,13 @@ def _mbis_cycle(tmpden, pairs, mshell, pop, sig, block=4096):
     from the mbis_pairs cache."""
     pptr, pj, pd, maxpairs = pairs
     amp, dmax, dmax_atom = _mbis_amp_dmax(mshell, pop, sig)
+    device = gpu_device(len(pj))
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
+
+        out = gpu_kernels.on_device(gpu_mbis.mbis_map, tmpden, pairs, amp, sig, dmax, device)
+        if out is not None:
+            return out
     ppop, psig = _mbis_map_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, block,
                                   maxpairs * MBIS_MAXSHELL)
     return ppop.sum(axis=0), psig.sum(axis=0)
@@ -1043,8 +1128,17 @@ def _mbis_jacobian_matrix(tmpden, pairs, coords, mshell, pop, sig):
     jj, kk = np.nonzero(ok)
     pair_id = np.full((nat, nat), -1, dtype=np.int64)
     pair_id[jj, kk] = np.arange(len(jj))
-    blocks, dg = _mbis_jac_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, pair_id, len(jj),
-                                  maxpairs * MBIS_MAXSHELL)
+    device = gpu_device(len(pj))
+    out = None
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
+
+        out = gpu_kernels.on_device(gpu_mbis.mbis_jac_blocks, tmpden, pairs, mshell, amp, sig, dmax, jj, kk, device)
+    if out is not None:
+        blocks, dg = out
+    else:
+        blocks, dg = _mbis_jac_blocks(tmpden, pptr, pj, pd, mshell, amp, sig, dmax, dmax_atom, pair_id, len(jj),
+                                      maxpairs * MBIS_MAXSHELL)
     live = _mbis_live(mshell, pop)
     n = int(live.sum())
     d0, d1, d2, d3 = (dg[q][live] for q in range(4))
@@ -1356,6 +1450,14 @@ def mbis_objective(grel, coords, tmpden, atnums, mshell, pop, sig, block=4096):
     ranks first."""
     amp, dmax, dmax_atom = _mbis_amp_dmax(mshell, pop, sig)
     dmax_atom2 = np.where(dmax_atom < 0, -1.0, dmax_atom**2)
+    device = gpu_device(tmpden.size)
+    if device and device.startswith("cuda"):
+        from qtaim_gen.source.core import gpu_kernels, gpu_mbis
+
+        out = gpu_kernels.on_device(gpu_mbis.mbis_objective, grel, coords, tmpden, amp, sig, dmax, dmax_atom2,
+                                    block, device)
+        if out is not None:
+            return out
     return float(_mbis_logsum_all(grel, coords, tmpden, mshell, amp, sig, dmax, dmax_atom2, block).sum())
 
 
@@ -1854,6 +1956,8 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
             fcomp = np.zeros((nat, len(f_occ)))
         t["fukui"] = time.perf_counter() - t0
     nelec_grid = 0.0
+    # the occupied orbitals whose squared values the Fukui step takes from the density pass
+    fukui_cols = occ_cols if fukui_ok and reuse_occ else None
 
     for b in range(nat):
         pts = grid_pts + coords[b]
@@ -1862,20 +1966,18 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
             # one pass for the density, its derivatives (ELF, IBSI) and the Fukui orbitals: the
             # values come from the derivative kernel's primitives (roundoff-level against the
             # full_set 0 pass, which needs no derivatives)
-            d = density_derivatives(pts, wfx, basis, elf_only=not deriv_fuzzy, phi2=True,
+            d = density_derivatives(pts, wfx, basis, elf_only=not deriv_fuzzy,
+                                    phi2=False if fukui_cols is None else fukui_cols,
                                     cts=(vbasis["ct"],) if fukui_ok and share_prims else ())
-            phi2 = d.pop("phi2")
+            phi2_occ = d.pop("phi2", None)
             if fukui_ok and share_prims:
                 vphi = d.pop("cts")[0]
             rho, spin = d["rho"], d["spin"]
-        elif fukui_ok and share_prims:
-            phi, vphi = orbital_values(pts, coords, basis, cts=(vbasis["ct"],))
-            phi2 = phi ** 2
-            del phi
-            rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
         else:
-            phi2 = orbital_values(pts, coords, basis) ** 2
-            rho, spin = density(pts, coords, basis, wfx, phi2=phi2)
+            rho, spin, phi2_occ, extra = density_pass(pts, coords, basis, wfx, cols=fukui_cols,
+                                                      cts=(vbasis["ct"],) if fukui_ok and share_prims else ())
+            if extra:
+                vphi = extra[0]
         # at full_set 1 the merged pass is the derivative pass, timed as such
         t["derivatives" if level1 else "density"] += time.perf_counter() - t0
         t0 = time.perf_counter()
@@ -1936,7 +2038,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
                 if not share_prims:
                     vphi = orbital_values(pts, coords, vbasis)
                 if reuse_occ:
-                    fcomp[b, f_occd] = hw @ phi2[:, occ_cols]
+                    fcomp[b, f_occd] = hw @ phi2_occ
                     fcomp[b, f_virt] = hw @ vphi ** 2
                 else:
                     fcomp[b] = hw @ vphi ** 2
@@ -1947,6 +2049,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
                 on = how != 0.0
                 fcomp[b] += how[on] @ orbital_values(opts[on], coords, abasis) ** 2
                 t["fukui"] += time.perf_counter() - t0
+    gpu_step_done()
 
     if fukui_ok:
         fukui, fukui_meta = fukui_values(fcomp, f_energy, f_occ, f_spin)
@@ -1964,7 +2067,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
         for b in range(nat):
             pts = mgrid_pts + coords[b]
             rho, _ = density(pts, coords, basis, wfx)
-            td_m[b] = _becke(pts, coords, rinv, aij, BECKE_TOL)[:, b] * mgrid_wts * rho
+            td_m[b] = becke_column(pts, coords, rinv, aij, b) * mgrid_wts * rho
         mbis_mode = mbis_mode or MBIS_MODE
         selection = {}
         charge_rec, fuzzy_rec = {}, {}
@@ -1979,6 +2082,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
         degenerate = {"charge": mbis_degenerate(cm, cp, cs)}
         del td_m
         t["mbis_charge"] = time.perf_counter() - t0
+        gpu_step_done()
         # MBIS fuzzy: refit on the main grid (fuzzyana calls MBIS(2,0) unwrapped),
         # radial tables from the fit, then integrate like the Hirshfeld fuzzy steps
         t0 = time.perf_counter()
@@ -2008,6 +2112,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
             if open_shell:
                 fz["ms"] += h.T @ td_spin[b]
         t["mbis_fuzzy"] = time.perf_counter() - t0
+        gpu_step_done()
 
     if level1:
         from qtaim_gen.source.core.chelpg import chelpg
@@ -2086,6 +2191,7 @@ def run(wfx_path, nrad=75, nang=434, radcut=10.0, bond_nrad=45, bond_nang=170, f
 
     out["_meta"] = {
         "engine": "charge_engine_worker",
+        **gpu_meta(),
         "grid": {"nrad": nrad, "nang": nang, "radcut": radcut, "points_per_atom": int(len(grid_wts)),
                  "bond_nrad": bond_nrad, "bond_nang": bond_nang, "lbo_nrad": LBO_NRAD, "lbo_nang": LBO_NANG},
         # IBSI on the main grid: pairs up to IBSI_PRINT_DIST Angstrom, H2 reference value used

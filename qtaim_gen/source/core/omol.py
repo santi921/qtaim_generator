@@ -2185,6 +2185,7 @@ def _run_surface_engine(
 
     import numba
     from qtaim_gen.source.core import surface_engine
+    from qtaim_gen.source.core.charge_engine import gpu_meta
 
     _drop_engine_records(folder, ["surface_engine"] + (["other_esp"] if "other_esp" in todo else []), todo)
     numba.set_num_threads(max(1, min(n_threads, numba.config.NUMBA_NUM_THREADS)))
@@ -2241,6 +2242,7 @@ def _run_surface_engine(
     else:
         failures.pop("other_esp", None)
     provenance.record_engine(folder, "surface_engine", {
+        **gpu_meta(),
         "failures": failures,
         "surfaces": {**(prev.get("surfaces") or {}), **{r: m for r, (_, m) in results.items() if m}}})
     logger.info(
@@ -2276,11 +2278,14 @@ def _run_engines(
         try:
             if qtaim_engine:
                 _run_qtaim_engine(folder, n_threads=n_threads, logger=logger, restart=restart)
+                _release_device()
             if charge_engine:
                 _run_charge_engine(folder, n_threads=n_threads, logger=logger, restart=restart, full_set=full_set)
+                _release_device()
                 _run_surface_engine(folder, n_threads=n_threads, logger=logger, restart=restart, full_set=full_set)
         finally:
             _release_wfx()
+            _release_device()
         if not ddec6:
             return
         # DDEC6's density grids are the likeliest step to be killed for memory, which in this
@@ -2637,6 +2642,15 @@ def _wfx_cached(wf_path: str) -> bool:
 def _release_wfx() -> None:
     """Drop this thread's shared wfx (a large job's coefficients are held twice)."""
     _loaded_wfx.key = _loaded_wfx.value = None
+
+
+def _release_device() -> None:
+    """On the device route (QTAIM_GEN_DEVICE), give the cached device memory of the engine
+    that just ran back, before the next engine or folder (gpu_kernels.release)."""
+    if os.environ.get("QTAIM_GEN_DEVICE"):
+        from qtaim_gen.source.core import gpu_kernels
+
+        gpu_kernels.release()
 
 
 def _wavefunction_present(folder: str) -> bool:

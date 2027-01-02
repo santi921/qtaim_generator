@@ -162,6 +162,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help=("local: the torch device of the engines' GPU route in every worker (QTAIM_GEN_DEVICE, e.g. cuda); "
+              "the workers are spread over the node's GPUs. Default: the numba route "
+              "(docs/engine_roadmap/gpu_plan.md)"),
+    )
+
+    parser.add_argument(
         "--n_nodes", type=int, default=1, help="number of nodes to use (HPC)"
     )
 
@@ -458,7 +467,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     assert type_runner in ["local", "local_threads", "hpc", "flux"], type_runner
     if type_runner == "local":
         parsl_config = local_process_config(n_workers=max(1, n_threads // n_threads_per_job),
-                                            threads_per_worker=n_threads_per_job)
+                                            threads_per_worker=n_threads_per_job,
+                                            device=getattr(args, "device", None))
     elif type_runner == "local_threads":
         parsl_config = base_config(n_workers=max(1, int(n_threads / n_threads_per_job)))
 

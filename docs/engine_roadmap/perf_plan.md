@@ -441,4 +441,5 @@ evaluation (6% fewer primitives per block), SVML (numba dropped it in 0.62).
   kernel gains there must come from fewer exp/erf calls and vectorizable loops, not numpy's exp.
 - GPU (P5): the orbital-value + density kernel feeds about 71% of full_set 0 today; NERSC GPU
   work goes on account gen0039_g. A Perlmutter GPU node has half the cores of a CPU node at the
-  same charge, so the comparison is against the optimized CPU path.
+  same charge, so the comparison is against the optimized CPU path. Plan and results:
+  [gpu_plan.md](gpu_plan.md) (branch perf/gpu-pilot, started 2026-12-28).

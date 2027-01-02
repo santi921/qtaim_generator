@@ -33,7 +33,7 @@ import numpy as np
 from numba import njit
 from scipy.spatial import Delaunay, QhullError
 
-from qtaim_gen.source.core.charge_engine import B2A
+from qtaim_gen.source.core.charge_engine import B2A, gpu_meta
 from qtaim_gen.source.core.qtaim_engine import density_derivatives
 from qtaim_gen.source.data.engine_versions import ENGINE_VERSION
 
@@ -719,6 +719,7 @@ def qtaim_engine_out(res, seconds, settings):
     meta = {
         "version": ENGINE_VERSION,
         **settings,
+        **gpu_meta(),
         "poincare_hopf": int(res["poincare_hopf"]),
         "poincare_hopf_full_set": int(res["poincare_hopf_full_set"]),
         "counts_full_set": [int(c) for c in res["counts_full_set"]],
