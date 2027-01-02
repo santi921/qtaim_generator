@@ -289,6 +289,7 @@ def test_ddec6_reads_generator_wfx_behind_a_root_wfn(folder, monkeypatch):
 
 
 def test_runner_refuses_ddec6_with_wfn(tmp_path):
+    pytest.importorskip("parsl")
     from qtaim_gen.source.scripts.full_runner_parsl_alcf import main
 
     with pytest.raises(SystemExit):

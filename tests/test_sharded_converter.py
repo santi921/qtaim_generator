@@ -301,6 +301,7 @@ def test_merge_with_scaling(tmp_path):
             b'scaled', b'scaler_finalized', b'length', b'processed_source_keys',
             b'feature_names', b'feature_size', b'target_dict', b'element_set',
             b'allowed_ring_size', b'allowed_charges', b'allowed_spins',
+            b'extra_dataset_info',
         }
 
         for key, value in cursor:
@@ -328,11 +329,8 @@ def test_merge_with_scaling(tmp_path):
 
         # Verify scaled metadata exists and is True
         scaled_value = txn.get(b'scaled')
-        if scaled_value:
-            is_scaled = pickle.loads(scaled_value)
-            # Note: This may not be True if scaling was skipped for some reason
-            # Just verify the metadata key exists
-            assert isinstance(is_scaled, bool), "scaled metadata should be a bool"
+        assert scaled_value is not None, "scaled metadata should exist"
+        assert pickle.loads(scaled_value) is True, "scaled metadata should be True"
 
     env.close()
 
@@ -386,6 +384,253 @@ def _helper_init_sharding(self, shard_index, total_shards):
 
 # Monkey patch for testing
 BaseConverter._Converter__init_sharding = _helper_init_sharding
+
+
+@pytest.mark.skipif(
+    not os.path.exists(os.path.join(os.path.dirname(__file__), "test_files", "lmdb_tests")),
+    reason="Test fixtures not available"
+)
+def test_sharded_general_converter_schema_consistency_and_default_unfinalized_scaler(tmp_path):
+    """
+    P0-BUG-05 & P1-BUG-10 regression:
+    Shard 0 gets open-shell UKS + singlet; Shard 1 gets ONLY RKS singlets.
+    Both shards discover identical schemas (with 0.0 closed-shell spin features),
+    save unfinalized scalers by default when total_shards > 1, write .done sentinels,
+    and merge cleanly.
+    """
+    import lmdb
+    import pickle
+    from qtaim_gen.source.core.converter import GeneralConverter
+
+    merged_folder = os.path.join(
+        os.path.dirname(__file__), "test_files", "lmdb_tests", "generator_lmdbs_merged"
+    )
+    # Build stripped charge & fuzzy LMDBs where RKS singlets (orca5_rks, orca6_rks -> Shard 1)
+    # carry ZERO spin keys, so Shard 1 genuinely lacks spin keys on its own molecules.
+    clean_charge = str(tmp_path / "clean_charge.lmdb")
+    clean_fuzzy = str(tmp_path / "clean_fuzzy.lmdb")
+
+    src_c = lmdb.open(os.path.join(merged_folder, "merged_charge.lmdb"), subdir=False, readonly=True, lock=False)
+    dst_c = lmdb.open(clean_charge, subdir=False, map_size=50 * 1024 * 1024)
+    with src_c.begin() as rtxn, dst_c.begin(write=True) as wtxn:
+        for k, v in rtxn.cursor():
+            if k == b"length":
+                wtxn.put(k, v)
+                continue
+            d = pickle.loads(v)
+            if k in (b"orca5_rks", b"orca6_rks"):
+                for scheme_dict in d.values():
+                    if isinstance(scheme_dict, dict):
+                        scheme_dict.pop("spin", None)
+            wtxn.put(k, pickle.dumps(d))
+    dst_c.sync()
+    dst_c.close()
+    src_c.close()
+
+    src_f = lmdb.open(os.path.join(merged_folder, "merged_fuzzy.lmdb"), subdir=False, readonly=True, lock=False)
+    dst_f = lmdb.open(clean_fuzzy, subdir=False, map_size=50 * 1024 * 1024)
+    with src_f.begin() as rtxn, dst_f.begin(write=True) as wtxn:
+        for k, v in rtxn.cursor():
+            if k == b"length":
+                wtxn.put(k, v)
+                continue
+            d = pickle.loads(v)
+            if k in (b"orca5_rks", b"orca6_rks"):
+                d = {fk: fv for fk, fv in d.items() if "spin" not in fk}
+            wtxn.put(k, pickle.dumps(d))
+    dst_f.sync()
+    dst_f.close()
+    src_f.close()
+
+    shard_dirs = []
+    shard_feature_names = []
+
+    for shard_idx in range(2):
+        shard_dir = tmp_path / f"shard_{shard_idx}"
+        shard_dir.mkdir()
+        cfg = {
+            "chunk": -1,
+            "filter_list": ["scaled", "length"],
+            "restart": False,
+            "allowed_ring_size": [3, 4, 5, 6, 7, 8],
+            "allowed_charges": None,
+            "allowed_spins": None,
+            "keys_target": {"atom": ["charge_hirshfeld"], "bond": [], "global": []},
+            "keys_data": {"atom": [], "bond": [], "global": ["n_atoms"]},
+            "lmdb_path": str(shard_dir),
+            "lmdb_name": "graphs.lmdb",
+            "lmdb_locations": {
+                "geom_lmdb": os.path.join(merged_folder, "merged_geom.lmdb"),
+                "charge_lmdb": clean_charge,
+                "fuzzy_full_lmdb": clean_fuzzy,
+            },
+            "charge_filter": ["bader", "hirshfeld"],
+            "fuzzy_filter": ["mbis_fuzzy_spin", "elf_fuzzy"],
+            "bonding_scheme": "structural",
+            "shard_index": shard_idx,
+            "total_shards": 2,
+            "skip_scaling": True,
+            # Omit save_unfinalized_scaler to verify default True when total_shards > 1
+            "n_workers": 2,
+        }
+        conv = GeneralConverter(cfg, config_path=str(shard_dir / "config.json"))
+        assert conv.save_unfinalized_scaler is True
+        info = conv.process(return_info=True)
+        assert info["processed_count"] == 2
+        assert (shard_dir / f"shard_{shard_idx}.done").exists()
+        assert (shard_dir / f"feature_scaler_unfinalized_shard_{shard_idx}.pt").exists()
+
+        env = lmdb.open(conv.file, subdir=False, readonly=True, lock=False)
+        with env.begin() as txn:
+            shard_feature_names.append(pickle.loads(txn.get(b"feature_names")))
+        env.close()
+        shard_dirs.append(str(shard_dir))
+
+    assert shard_feature_names[0] == shard_feature_names[1]
+    assert "spin_bader" in shard_feature_names[1]["atom"]
+    assert "fuzzy_mbis_fuzzy_spin" in shard_feature_names[1]["atom"]
+
+    merged_dir = tmp_path / "merged"
+    merged_path = GeneralConverter.merge_shards(
+        shard_dirs=shard_dirs,
+        output_dir=str(merged_dir),
+        output_name="merged.lmdb",
+        skip_scaling=False,
+    )
+    env = lmdb.open(merged_path, subdir=False, readonly=True, lock=False)
+    with env.begin() as txn:
+        assert pickle.loads(txn.get(b"length")) == 4
+        assert pickle.loads(txn.get(b"scaled")) is True
+    env.close()
+
+
+def test_merge_shards_raises_on_schema_mismatch(tmp_path):
+    """P0-BUG-05 regression: merge_shards refuses to concatenate mismatched schemas."""
+    import lmdb
+    import pickle
+
+    shard_dirs = []
+    for i, atom_feats in enumerate((["a", "b"], ["a", "c"])):
+        sd = tmp_path / f"shard_{i}"
+        sd.mkdir()
+        env = lmdb.open(str(sd / f"graphs_shard_{i}.lmdb"), subdir=False, map_size=10 * 1024 * 1024)
+        with env.begin(write=True) as txn:
+            txn.put(b"0", pickle.dumps(b"dummy"))
+            txn.put(b"length", pickle.dumps(1))
+            txn.put(b"feature_names", pickle.dumps({"atom": atom_feats}))
+            txn.put(b"feature_size", pickle.dumps({"atom": 2}))
+        env.sync()
+        env.close()
+        shard_dirs.append(str(sd))
+
+    with pytest.raises(ValueError, match="Schema mismatch on 'feature_names'"):
+        BaseConverter.merge_shards(
+            shard_dirs=shard_dirs,
+            output_dir=str(tmp_path / "merged"),
+            skip_scaling=True,
+        )
+
+
+@pytest.mark.skipif(
+    not os.path.exists(os.path.join(os.path.dirname(__file__), "test_files", "lmdb_tests")),
+    reason="Test fixtures not available"
+)
+def test_auto_merge_waits_for_done_sentinels_and_normalizes_trailing_slash(tmp_path):
+    """P1-BUG-10 regression: _auto_merge_shards skips incomplete shards and handles trailing slash."""
+    geom_lmdb = os.path.join(
+        os.path.dirname(__file__),
+        "test_files",
+        "lmdb_tests",
+        "generator_lmdbs_merged",
+        "merged_geom.lmdb",
+    )
+    shard0_dir = tmp_path / "shard_0"
+    shard1_dir = tmp_path / "shard_1"
+    shard0_dir.mkdir()
+    shard1_dir.mkdir()
+
+    # Shard 1 finishes first while shard_0 has NO shard_0.done sentinel yet;
+    # pass trailing slash on lmdb_path to verify os.path.normpath fix.
+    cfg1 = _base_config(str(shard1_dir) + "/", geom_lmdb, "graphs.lmdb")
+    cfg1["shard_index"] = 1
+    cfg1["total_shards"] = 2
+    cfg1["skip_scaling"] = True
+    cfg1["auto_merge"] = True
+    conv1 = BaseConverter(cfg1, config_path=str(shard1_dir / "config.json"))
+    conv1.process(return_info=True)
+
+    # Premature merge must NOT have happened because shard_0.done is missing
+    assert not (tmp_path / "merged" / "merged.lmdb").exists()
+
+    # Now finish shard 0 (writes shard_0.done) and re-trigger auto-merge
+    cfg0 = _base_config(str(shard0_dir) + "/", geom_lmdb, "graphs.lmdb")
+    cfg0["shard_index"] = 0
+    cfg0["total_shards"] = 2
+    cfg0["skip_scaling"] = True
+    conv0 = BaseConverter(cfg0, config_path=str(shard0_dir / "config.json"))
+    conv0.process(return_info=True)
+    assert (shard0_dir / "shard_0.done").exists()
+
+    conv1._auto_merge_shards()
+    assert (tmp_path / "merged" / "merged.lmdb").exists()
+
+
+@pytest.mark.skipif(
+    not os.path.exists(os.path.join(os.path.dirname(__file__), "test_files", "lmdb_tests")),
+    reason="Test fixtures not available"
+)
+@pytest.mark.parametrize("strategy", ["skip", "sentinel"])
+def test_general_converter_missing_fuzzy_logs_fuzzy_full_without_keyerror(tmp_path, strategy):
+    """P1-BUG-09 regression: missing fuzzy entry logs under fail_log_dict['fuzzy_full']."""
+    import lmdb
+    import pickle
+    from qtaim_gen.source.core.converter import GeneralConverter
+
+    merged_dir = os.path.join(
+        os.path.dirname(__file__), "test_files", "lmdb_tests", "generator_lmdbs_merged"
+    )
+    partial_fuzzy = str(tmp_path / "partial_fuzzy.lmdb")
+    src = lmdb.open(os.path.join(merged_dir, "merged_fuzzy.lmdb"), subdir=False, readonly=True, lock=False)
+    dst = lmdb.open(partial_fuzzy, subdir=False, map_size=50 * 1024 * 1024)
+    with src.begin() as rtxn, dst.begin(write=True) as wtxn:
+        for k in (b"orca5_rks", b"orca5_uks", b"orca6_rks"):
+            wtxn.put(k, rtxn.get(k))
+        wtxn.put(b"length", pickle.dumps(3))
+    dst.sync()
+    dst.close()
+    src.close()
+
+    out_dir = tmp_path / f"out_{strategy}"
+    out_dir.mkdir()
+    cfg = {
+        "chunk": -1,
+        "filter_list": ["scaled", "length"],
+        "restart": False,
+        "allowed_ring_size": [3, 4, 5, 6, 7, 8],
+        "allowed_charges": None,
+        "allowed_spins": None,
+        "keys_target": {"atom": [], "bond": [], "global": []},
+        "keys_data": {"atom": ["fuzzy_elf_fuzzy"], "bond": [], "global": ["n_atoms"]},
+        "data_inputs": ["geom", "fuzzy"],
+        "fuzzy_filter": ["elf_fuzzy"],
+        "missing_data_strategy": strategy,
+        "bonding_scheme": "structural",
+        "lmdb_path": str(out_dir),
+        "lmdb_name": "graphs.lmdb",
+        "lmdb_locations": {
+            "geom_lmdb": os.path.join(merged_dir, "merged_geom.lmdb"),
+            "fuzzy_full_lmdb": partial_fuzzy,
+        },
+        "n_workers": 1,
+        "skip_scaling": True,
+    }
+    conv = GeneralConverter(cfg)
+    info = conv.process(return_info=True)
+    assert "orca5" in info["fail_log_dict"]["fuzzy_full"]
+    if strategy == "skip":
+        assert info["processed_count"] == 3
+    else:
+        assert info["processed_count"] == 4
 
 
 if __name__ == "__main__":

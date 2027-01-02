@@ -59,6 +59,9 @@ def test_explicit_key_list_is_not_mutated():
 
 
 def test_converter_config_listing_the_field_still_builds_graphs(tmp_path):
+    import pytest
+
+    pytest.importorskip("qtaim_embed")
     from qtaim_gen.source.core.converter import QTAIMConverter
 
     base = os.path.join(os.path.dirname(__file__), "test_files", "lmdb_tests", "generator_lmdbs_merged")

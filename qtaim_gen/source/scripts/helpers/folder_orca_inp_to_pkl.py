@@ -102,7 +102,7 @@ def main(argv=None):
             charge=int(comment.split()[0]), spin_multiplicity=temp_spin
         )
 
-        molecule_graph = MoleculeGraph.with_empty_graph(molecule)
+        molecule_graph = MoleculeGraph.from_empty_graph(molecule)
         molecule_graphs.append(molecule_graph)
         molecules.append(molecule)
 

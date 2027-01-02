@@ -250,6 +250,7 @@ def test_child_ignores_a_qtaim_gen_package_in_the_job_folder(tmp_path):
 def test_runner_local_modes(tmp_path, monkeypatch, capsys, type_runner, executor, subprocess_engines):
     """local: worker processes with the engines in the worker; local_threads: threads of one
     process with an engine child per folder. A folder whose worker died fails alone."""
+    pytest.importorskip("parsl")
     from qtaim_gen.source.scripts import full_runner_parsl_alcf as runner
 
     seen = {"tasks": []}
@@ -322,6 +323,7 @@ def test_engine_killed_in_process_leaves_no_stale_records(tmp_path, monkeypatch)
 
 
 def test_local_process_config_caps_workers_at_available_cpus(monkeypatch, capsys):
+    pytest.importorskip("parsl")
     from qtaim_gen.source.utils import parsl_configs
 
     monkeypatch.setattr(parsl_configs.os, "sched_getaffinity", lambda pid: set(range(4)))

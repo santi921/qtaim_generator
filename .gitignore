@@ -1,59 +1,87 @@
-*cri
-*data
+# Chemistry / job intermediates and outputs
+*.cri
+*.data
 *.densities
 *.err
 *.ec
-*ges
-*gz
-*gbw
-*gjf
-*in
-*ipynb
-*json
+*.ges
+*.gz
+*.gbw
+*.gjf
+*.in
+*.ipynb
+*.json
 !qtaim_gen/source/scripts/helpers/configs_converter/*.json
-*ini
+!qtaim_gen/source/scripts/options_qm.json
+*.ini
+!pytest.ini
+!qtaim_gen/source/data/settings.ini
+!qtaim_gen/source/settings.ini
 *.lmdb
 *.lmdb-lock
 !tests/test_files/**/*.lmdb
 !tests/test_files/**/*.lmdb-lock
 *-lock
-*log
-*out
-*output*
-*mfwn
-*out
-*png
+*.log
+*.out
+*.output
+/output/
+*.mfwn
+*.mwfn
+*.png
 !assets/*.png
-*pkl
+*.pkl
 *PKG-INFO*
-*pt 
-*pyc
-*save
+*.pt
+*.pyc
+*.save
 *settings.ini
-*sh
-*tmp
-*traj
-*txt
-*vmd
-*wfn
-*wfn
-*wfx
-*xyz
+!qtaim_gen/source/data/settings.ini
+!qtaim_gen/source/settings.ini
+*.sh
+!docs/neurips/build.sh
+!qtaim_gen/source/scripts/sbatch_files/gen.sh
+!qtaim_gen/source/scripts/sbatch_files/qtaim.sh
+!scripts/run_soap_featurization.sh
+*.tmp
+*.traj
+*.txt
+*.vmd
+*.wfn
+*.wfx
+*.xyz
 
-# working folders for dev
-examples/
+# Python build, packaging, and tool caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Local archives / scratch binaries
+lbnl_talk.zip
+
+# Working folders and local datasets
+/data/
+/examples/
 
 # W&B directories
-wandb/
-# internal planning/ai documents (not public)
+/wandb/
+
+# Internal planning / AI documents (not public)
 docs/plans/
 docs/solutions/
 docs/brainstorms/
-# neurips paper: track the LaTeX sources so the manuscript is version
-# controlled. Everything else under docs/neurips/ stays local: build artifacts,
-# figures (large binaries), and -- deliberately -- the confidential peer-review
-# material. This repo is PUBLIC and its URL is known to the reviewers, so the
-# reviews and our rebuttal strategy must never be pushed here.
+docs/master_list_todo.md
+
+# ICLR submission & confidential peer-review material (local only)
+docs/iclr/
+
+# NeurIPS paper: track LaTeX sources so the manuscript is version controlled.
+# Everything else under docs/neurips/ stays local: build artifacts, figures,
+# and confidential peer-review material.
 docs/neurips/*
 !docs/neurips/*.tex
 !docs/neurips/*.sty
@@ -67,12 +95,12 @@ docs/neurips/bib/*
 !docs/neurips/tables/
 docs/neurips/tables/*
 !docs/neurips/tables/*.tex
-# confidential -- peer review material and internal assessments, local only
+# Confidential -- peer review material and internal assessments, local only
 docs/neurips/neurips_reviews.md
 docs/neurips/neurips_rebuttals.md
 docs/neurips/neurips_status.md
 
-# experiment run outputs
+# Experiment run outputs
 runs/
 
 # Always track test fixtures regardless of extension rules above
@@ -88,9 +116,14 @@ runs/
 !tests/test_files/**/*.out
 !tests/test_files/**/*.gbw
 !tests/test_files/**/*.mfwn
+!tests/test_files/**/*.wfx
+!tests/test_files/**/*.xyz
+!tests/test_files/**/*.pkl
+!tests/test_files/**/*.cri
+tests/test_files/reaction/libe_qtaim_test.pkl
 data/profiling_study/runs/
 data/profiling_study/logs/
 
-# numba on-disk JIT cache (charge engine kernels)
+# Numba on-disk JIT cache (charge engine kernels)
 *.nbi
 *.nbc

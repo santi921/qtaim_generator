@@ -272,6 +272,7 @@ def test_newton_accept_maximum_leaves_normal_convergence_alone(monkeypatch):
 UCL6 = "/home/santiagovargas/dev/qtaim_generator/data/joe_collab/lrc_results/ijb_05_121a_UCl6_1/orca.wfx"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not os.path.exists(UCL6), reason="local X2C UCl6 wavefunction")
 def test_x2c_uranium_nuclear_cp_is_found():
     from qtaim_gen.source.core.charge_engine import prepare_basis, read_wfx
@@ -293,6 +294,7 @@ NITRATE_U = ("/home/santiagovargas/dev/qtaim_generator/data/actinide_dev/work/mu
              "x2c_UN3O11_spin_1_PBE0_X2C-TZVPPall/orca.wfx")
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not os.path.exists(NITRATE_U), reason="local X2C nitrate wavefunction")
 def test_heavy_nucleus_cp_is_translation_invariant():
     """The U nucleus of a centred nitrate, and the same molecule shifted 40 and 100 Bohr:
@@ -340,6 +342,7 @@ NITRATE_PU = ("/home/santiagovargas/dev/qtaim_generator/data/actinide_dev/work/m
               "x2c_PuNO5Cl3_spin_1_PBE0_X2C-SVPall/orca.wfx")
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not os.path.exists(NITRATE_PU), reason="local X2C nitrate wavefunction")
 def test_concurrent_engine_runs_in_threads_do_not_deadlock():
     """parsl's local runner runs jobs as threads of one process. A threadpoolctl library

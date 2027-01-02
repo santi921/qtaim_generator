@@ -50,9 +50,10 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import lmdb
 
 DESCRIPTORS = ("structure", "charge", "bond", "qtaim", "fuzzy", "other", "orca", "timings")
-META_KEYS = {b"length", b"scaled", b"scaler_finalized", b"element_set", b"feature_names",
-             b"feature_size", b"target_dict", b"processed_source_keys", b"allowed_charges",
-             b"allowed_ring_size", b"allowed_spins"}
+META_KEYS = {b"length", b"length_chunk", b"scaled", b"scaler_finalized", b"element_set",
+             b"feature_names", b"feature_size", b"target_dict", b"processed_source_keys",
+             b"allowed_charges", b"allowed_ring_size", b"allowed_spins",
+             b"extra_dataset_info", b"log_scale_features", b"split_name"}
 SAMPLES = 20
 CHUNK = 20000
 

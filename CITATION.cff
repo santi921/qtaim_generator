@@ -1,6 +1,8 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite the following work."
-title: "High-throughput quantum theory of atoms in molecules (QTAIM) for geometric deep learning of molecular and reaction properties"
+type: software
+title: "qtaim_generator"
+repository-code: "https://github.com/santi921/qtaim_generator"
 authors:
   - family-names: Vargas
     given-names: Santiago
@@ -8,11 +10,23 @@ authors:
     given-names: Winston
   - family-names: Alexandrova
     given-names: Anastassia
-date-released: 2024-01-01
-journal: "Digital Discovery"
-volume: "3"
-issue: "5"
-pages: "987-998"
-publisher: "RSC"
-doi: 10.1039/D4DD00057A
-url: "http://dx.doi.org/10.1039/D4DD00057A"
+preferred-citation:
+  type: article
+  title: "High-throughput quantum theory of atoms in molecules (QTAIM) for geometric deep learning of molecular and reaction properties"
+  authors:
+    - family-names: Vargas
+      given-names: Santiago
+    - family-names: Gee
+      given-names: Winston
+    - family-names: Alexandrova
+      given-names: Anastassia
+  journal: "Digital Discovery"
+  year: 2024
+  volume: 3
+  issue: 5
+  start: 987
+  end: 998
+  publisher:
+    name: "Royal Society of Chemistry"
+  doi: "10.1039/D4DD00057A"
+  url: "https://doi.org/10.1039/D4DD00057A"

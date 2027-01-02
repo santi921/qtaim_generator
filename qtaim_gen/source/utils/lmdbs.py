@@ -412,7 +412,7 @@ def inp_files_2_lmdbs(
                 spin_multiplicity=spin,
             )
 
-            molecule_graph = MoleculeGraph.with_empty_graph(molecule)
+            molecule_graph = MoleculeGraph.from_empty_graph(molecule)
 
             if folder_paths is not None:
                 identifier = _derive_lmdb_key(os.path.dirname(file), root_dir)
@@ -558,7 +558,7 @@ def parse_config_gen_to_embed(
 
 
 # charge schemes whose records carry a molecular dipole (charge_<scheme>_dipole_mag)
-CHARGE_DIPOLE_SCHEMES = ("hirshfeld", "adch", "cm5", "becke", "vdd")
+CHARGE_DIPOLE_SCHEMES = ("hirshfeld", "adch", "cm5", "becke", "vdd", "ddec6")
 
 
 def parse_charge_data( 
@@ -566,6 +566,7 @@ def parse_charge_data(
     n_atoms:int,
     charge_filter: Optional[List[str]] = None,
     fill_missing: Optional[float] = None,
+    include_dipoles: bool = True,
 ) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, float]]:
     """
     Parse charge-related data and update atom features.
@@ -579,6 +580,8 @@ def parse_charge_data(
             its dipole for CHARGE_DIPOLE_SCHEMES; every filtered scheme gets a global flag
             missing_charge_<scheme> (1.0 missing, 0.0 present), so all records share one
             feature set. None (default) leaves absent schemes out.
+        include_dipoles (bool): False omits the charge_<scheme>_dipole_mag globals. They are
+            computed from the same charges, so they leak the labels when a charge is a target.
     Returns:
         atom_feats_charge (Dict[int, Dict[str, Any]]): Dictionary containing atom features related
         to charge and spin information.
@@ -603,7 +606,7 @@ def parse_charge_data(
 
         # dipole (global)
         dip = data.get("dipole")
-        if isinstance(dip, dict) and "mag" in dip:
+        if include_dipoles and isinstance(dip, dict) and "mag" in dip:
             global_dipole_feats["charge_"+ charge_type + "_dipole_mag"] = float(dip["mag"])
 
         # spin
@@ -624,7 +627,7 @@ def parse_charge_data(
             if missing:
                 for idx in range(n_atoms):
                     atom_feats_charge[idx]["charge_" + scheme] = float(fill_missing)
-                if scheme in CHARGE_DIPOLE_SCHEMES:
+                if include_dipoles and scheme in CHARGE_DIPOLE_SCHEMES:
                     global_dipole_feats["charge_" + scheme + "_dipole_mag"] = float(fill_missing)
 
     return atom_feats_charge, global_dipole_feats
@@ -652,13 +655,15 @@ def parse_fuzzy_data(dict_fuzzy: dict, n_atoms: int, fuzzy_filter: Optional[List
         if fuzzy_filter is not None and fuzzy_type not in fuzzy_filter:
             continue
 
-        # extract and remove global keys 'sum' and 'abs_sum' if present
+        # extract global keys 'sum' and 'abs_sum' if present without mutating caller's dict
         for gk in ("sum", "abs_sum"):
             if gk in payload:
-                global_fuzzy_feats[f"fuzzy_{fuzzy_type}_{gk}"] = float(payload.pop(gk))
+                global_fuzzy_feats[f"fuzzy_{fuzzy_type}_{gk}"] = float(payload[gk])
 
         # atom-level entries: keys like '1_xxx', '2_yyy' -> parse once and assign
         for k, v in payload.items():
+            if k in ("sum", "abs_sum"):
+                continue
             try:
                 idx = int(k.split("_")[0]) - 1
             except Exception:

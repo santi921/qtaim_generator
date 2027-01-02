@@ -136,6 +136,9 @@ def test_converter_keeps_a_molecule_whose_scheme_is_missing(tmp_path):
     from pathlib import Path
 
     import lmdb
+    import pytest
+
+    pytest.importorskip("qtaim_embed")
 
     from qtaim_gen.source.core.converter import GeneralConverter
     from qtaim_gen.source.utils.scaling import _deserialize_graph
@@ -188,3 +191,93 @@ def test_a_skipped_esp_surface_needs_no_esp_fields(tmp_path):
     assert validate_other_dict(str(tmp_path / "other.json"), full_set=1)
     assert not validate_other_dict(str(tmp_path / "other.json"), full_set=2)
     assert validate_other_dict(str(tmp_path / "other.json"), full_set=2, skipped={"other_esp"})
+
+
+def test_fill_missing_schemes_handles_ddec6_spin_on_singlets_and_skipped_open_shell(tmp_path):
+    """Regression: fill_missing_schemes=True keeps singlets (0.0 spin) and skipped open-shell (NaN spin + dipole)."""
+    import math
+    import pickle
+    from pathlib import Path
+
+    import lmdb
+    import pytest
+
+    pytest.importorskip("qtaim_embed")
+    from qtaim_gen.source.core.converter import GeneralConverter
+    from qtaim_gen.source.utils.scaling import _deserialize_graph
+
+    base = Path(__file__).parent / "test_files" / "lmdb_tests" / "generator_lmdbs_merged"
+    charge_path = tmp_path / "charge_ddec6.lmdb"
+    src = lmdb.open(str(base / "merged_charge.lmdb"), subdir=False, readonly=True, lock=False)
+    dst = lmdb.open(str(charge_path), subdir=False, map_size=50 * 1024 * 1024)
+    with src.begin() as rtxn, dst.begin(write=True) as wtxn:
+        for k, v in rtxn.cursor():
+            if k == b"length":
+                wtxn.put(k, v)
+                continue
+            d = pickle.loads(v)
+            h_chg = d["hirshfeld"]["charge"]
+            if k == b"orca5":
+                # Open-shell probe or singlet with ddec6 spin present (discover spin_ddec6)
+                d["ddec6"] = {
+                    "charge": dict(h_chg),
+                    "spin": {ak: 0.01 for ak in h_chg},
+                    "dipole": {"mag": 0.5},
+                }
+            elif k in (b"orca5_rks", b"orca6_rks"):
+                # Closed-shell RKS singlets: ddec6 succeeded, no 'spin' sub-dict
+                d["ddec6"] = {
+                    "charge": dict(h_chg),
+                    "dipole": {"mag": 0.4},
+                }
+            # b"orca5_uks" (open-shell spin != 1): omit ddec6 completely (permanently skipped!)
+            wtxn.put(k, pickle.dumps(d))
+    dst.sync()
+    dst.close()
+    src.close()
+
+    out_dir = tmp_path / "out_ddec6"
+    cfg = {
+        "chunk": -1,
+        "filter_list": ["scaled", "length"],
+        "restart": False,
+        "allowed_ring_size": [3, 4, 5, 6, 7, 8],
+        "allowed_charges": None,
+        "allowed_spins": None,
+        "keys_target": {"atom": [], "bond": [], "global": []},
+        "keys_data": {"atom": [], "bond": [], "global": ["n_atoms"]},
+        "data_inputs": ["geom", "charge"],
+        "charge_filter": ["hirshfeld", "ddec6"],
+        "fill_missing_schemes": True,
+        "charge_dipole_global": True,
+        "lmdb_path": str(out_dir),
+        "lmdb_name": "g.lmdb",
+        "lmdb_locations": {
+            "geom_lmdb": str(base / "merged_geom.lmdb"),
+            "charge_lmdb": str(charge_path),
+        },
+        "n_workers": 1,
+        "skip_scaling": True,
+    }
+    info = GeneralConverter(cfg).process(return_info=True)
+    assert info["processed_count"] == 4
+
+    out = lmdb.open(str(out_dir / "g.lmdb"), subdir=False, readonly=True, lock=False)
+    with out.begin() as txn:
+        graphs = {g.mol_name: g for k, v in txn.cursor() if k.isdigit() for g in (_deserialize_graph(v),)}
+        names = pickle.loads(txn.get(b"feature_names"))
+    out.close()
+
+    spin_col = names["atom"].index("spin_ddec6")
+    dip_col = names["global"].index("charge_ddec6_dipole_mag")
+    miss_col = names["global"].index("missing_charge_ddec6")
+
+    # Closed-shell singlets received 0.0 for spin_ddec6
+    for rks_key in ("orca5_rks", "orca6_rks"):
+        assert graphs[rks_key]["global"].feat[0, miss_col] == 0.0
+        assert (graphs[rks_key]["atom"].feat[:, spin_col] == 0.0).all()
+
+    # Open-shell skipped molecule received NaN for spin_ddec6 and charge_ddec6_dipole_mag
+    assert graphs["orca5_uks"]["global"].feat[0, miss_col] == 1.0
+    assert math.isnan(float(graphs["orca5_uks"]["global"].feat[0, dip_col]))
+    assert all(math.isnan(v) for v in graphs["orca5_uks"]["atom"].feat[:, spin_col].tolist())

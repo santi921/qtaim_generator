@@ -23,6 +23,7 @@ from glob import glob
 
 import lmdb
 
+from qtaim_gen.source.utils.label_order import validate_lmdb_label_order
 from qtaim_gen.source.utils.multi_vertical import (
     MultiVerticalPipelineConfig,
     SplitPlan,
@@ -33,7 +34,7 @@ from qtaim_gen.source.utils.splits import SPLIT_NAMES
 
 
 def _lmdb_is_complete(lmdb_path: str) -> bool:
-    """Check if an LMDB exists and has a valid length metadata key."""
+    """Check if a shard LMDB finalized cleanly (has target_dict and length > 0)."""
     if not os.path.exists(lmdb_path):
         return False
     try:
@@ -41,10 +42,17 @@ def _lmdb_is_complete(lmdb_path: str) -> bool:
             lmdb_path, subdir=False, readonly=True, lock=False,
             readahead=False, meminit=False,
         )
-        with env.begin(write=False) as txn:
-            val = txn.get(b"length")
-        env.close()
-        return val is not None
+        try:
+            with env.begin(write=False) as txn:
+                if txn.get(b"target_dict") is None:
+                    return False
+                raw_len = txn.get(b"length")
+                if raw_len is None:
+                    return False
+                length = pickle.loads(raw_len)
+            return isinstance(length, int) and length > 0
+        finally:
+            env.close()
     except Exception:
         return False
 
@@ -144,6 +152,11 @@ def build_phase(
             for i in range(n_eff):
                 shard_path = os.path.join(split_dir, f"shard_{i}.lmdb")
                 if _lmdb_is_complete(shard_path):
+                    validate_lmdb_label_order(
+                        shard_path,
+                        plan.converter_configs[vert.name].get("keys_target"),
+                        context=f"{vert.name}/{split_name}/shard_{i} ({shard_path})",
+                    )
                     print(f"[Build] Skipping {vert.name}/{split_name}/shard_{i} (complete)")
                     continue
                 jobs.append((vert.name, split_name, i, keys[i::n_eff], split_dir))
